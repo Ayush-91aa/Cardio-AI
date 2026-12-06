@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 import numpy as np
 
-from cardioai.data.ptbxl_schema import STANDARD_12_LEADS
+from cardioai.data.ptbxl_schema import STANDARD_12_LEADS, SUPERCLASS_DESCRIPTIONS
 from cardioai.preprocessing.features import extract_ecg_features
 from cardioai.preprocessing.filters import preprocess_ecg
 
@@ -80,8 +80,9 @@ def explain_ecg_prediction(
     if metadata is None:
         metadata = {}
 
-    # 1. Preprocess signal
-    clean_signal, _ = preprocess_ecg(raw_signal, fs=fs)
+    # 1. Preprocess signal matching the model's training setting
+    use_norm = getattr(model, "normalize_signals", False)
+    clean_signal, _ = preprocess_ecg(raw_signal, fs=fs, normalize=use_norm)
 
     # 2. Extract features (144 features: 12 features per lead * 12 leads)
     feat_vector = extract_ecg_features(clean_signal, fs=fs).reshape(1, -1)
@@ -95,15 +96,22 @@ def explain_ecg_prediction(
     coefs = clf.coef_[0]  # Shape: (144,)
     intercept = float(clf.intercept_[0])
 
-    probs = clf.predict_proba(feat_vector)[0]
+    target_disease = getattr(model, "target_superclass", "MI")
+    threshold = float(getattr(model, "optimal_threshold", 0.5))
+
+    probs = pipeline.predict_proba(feat_vector)[0]
     mi_prob = float(probs[1])
-    pred_class = int(mi_prob >= 0.5)
-    pred_label = "Myocardial Infarction (MI)" if pred_class == 1 else "Normal / Non-MI"
+    pred_class = int(mi_prob >= threshold)
+    disease_desc = SUPERCLASS_DESCRIPTIONS.get(target_disease, target_disease)
+    if target_disease == "MI":
+        pred_label = "Myocardial Infarction (MI)" if pred_class == 1 else "Normal / Non-MI"
+    else:
+        pred_label = f"{target_disease} Positive" if pred_class == 1 else f"Non-{target_disease}"
 
     # Risk categorization
-    if mi_prob >= 0.65:
+    if mi_prob >= max(threshold + 0.15, 0.65):
         risk_category = "High Risk"
-    elif mi_prob >= 0.40:
+    elif mi_prob >= min(threshold, 0.40):
         risk_category = "Moderate / Borderline"
     else:
         risk_category = "Low Risk"

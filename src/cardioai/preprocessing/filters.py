@@ -140,3 +140,33 @@ def preprocess_ecg(
         processed = filtered
 
     return processed, integrity_report
+
+
+def preprocess_batch(
+    raw_signals_3d: np.ndarray,
+    fs: float = 100.0,
+    lowcut: float = 0.5,
+    highcut: float = 40.0,
+    order: int = 2,
+    normalize: bool = True,
+) -> np.ndarray:
+    """
+    Vectorized end-to-end preprocessing for a batch of 12-lead ECG recordings.
+    Input shape: (N, T, 12)
+    Output shape: (N, T, 12) float32
+    """
+    clean = np.nan_to_num(np.asarray(raw_signals_3d, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+
+    nyquist = 0.5 * fs
+    low = lowcut / nyquist
+    high = min(highcut / nyquist, 0.999)
+    b, a = signal.butter(order, [low, high], btype="bandpass")
+
+    filtered = signal.filtfilt(b, a, clean, axis=1)
+
+    if normalize:
+        mean = np.mean(filtered, axis=1, keepdims=True)
+        std = np.std(filtered, axis=1, keepdims=True)
+        filtered = (filtered - mean) / (std + 1e-8)
+
+    return filtered.astype(np.float32)

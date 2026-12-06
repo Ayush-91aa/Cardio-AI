@@ -216,3 +216,89 @@ def load_dataset_records(
     filtered_df = db_df.loc[valid_ids].copy()
 
     return X, y, filtered_df
+
+
+def load_multilabel_dataset(
+    db_df: pd.DataFrame,
+    base_dir: Optional[Path] = None,
+    max_records: Optional[int] = None,
+    code_to_super: Optional[Dict[str, str]] = None,
+    target_superclasses: Optional[List[str]] = None,
+) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
+    """
+    Loads all locally available waveform records along with a multi-label binary matrix
+    across diagnostic superclasses (default: ['NORM', 'MI', 'STTC', 'CD', 'HYP']).
+
+    Returns:
+        X: 3D array of shape (N, 1000, 12)
+        Y: 2D binary array of shape (N, K) where K = len(target_superclasses)
+        metadata_df: DataFrame of corresponding rows indexed by ecg_id
+    """
+    if base_dir is None:
+        repo_root = Path(__file__).resolve().parent.parent.parent.parent
+        base_dir = repo_root / "data" / "raw" / "ptbxl"
+
+    if target_superclasses is None:
+        target_superclasses = list(DIAGNOSTIC_SUPERCLASSES)
+
+    if code_to_super is None:
+        scp_path = base_dir / "scp_statements.csv"
+        if scp_path.is_file():
+            scp_df = load_scp_statements(scp_path)
+            code_to_super = get_diagnostic_superclass_mapping(scp_df)
+        else:
+            code_to_super = {}
+
+    available_indices = []
+    for ecg_id, row in db_df.iterrows():
+        rel = row["filename_lr"]
+        if (base_dir / f"{rel}.dat").is_file() and (base_dir / f"{rel}.hea").is_file():
+            available_indices.append(ecg_id)
+            if max_records and len(available_indices) >= max_records:
+                break
+
+    if not available_indices:
+        raise FileNotFoundError(
+            f"No local waveform files found in {base_dir}. "
+            "Please run downloader.py first."
+        )
+
+    signals = [None] * len(available_indices)
+    label_rows = [None] * len(available_indices)
+    valid_mask = [False] * len(available_indices)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _load_one(pos_and_id):
+        pos, eid = pos_and_id
+        try:
+            record = load_ptbxl_record(eid, db_df, base_dir, code_to_super)
+            rec_classes = set(record.superclasses or [])
+            return (
+                pos,
+                record.signal.astype(np.float32),
+                [1 if sc in rec_classes else 0 for sc in target_superclasses],
+                True,
+                None,
+            )
+        except Exception as exc:
+            return (pos, None, None, False, f"ecg_id {eid}: {exc}")
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        for pos, sig, lbl, ok, err in executor.map(_load_one, enumerate(available_indices)):
+            if ok:
+                signals[pos] = sig
+                label_rows[pos] = lbl
+                valid_mask[pos] = True
+            else:
+                print(f"[!] Warning: Skipped {err}")
+
+    kept_signals = [s for s, ok in zip(signals, valid_mask) if ok]
+    kept_labels = [l for l, ok in zip(label_rows, valid_mask) if ok]
+    valid_ids = [eid for eid, ok in zip(available_indices, valid_mask) if ok]
+
+    X = np.stack(kept_signals, axis=0)
+    Y = np.array(kept_labels, dtype=np.int32)
+    filtered_df = db_df.loc[valid_ids].copy()
+
+    return X, Y, filtered_df

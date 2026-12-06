@@ -93,15 +93,53 @@ def extract_ecg_features(signal_12lead: np.ndarray, fs: float = 100.0) -> np.nda
 
 def extract_features_batch(signals_3d: np.ndarray, fs: float = 100.0) -> np.ndarray:
     """
-    Extracts features for a batch of recordings.
-    Input shape: (N, 1000, 12)
-    Output shape: (N, 144)
+    Vectorized feature extraction for a batch of 12-lead ECG recordings.
+    Input shape: (N, T, 12)
+    Output shape: (N, 144) — matches extract_ecg_features lead-by-lead ordering.
     """
-    n_records = signals_3d.shape[0]
-    feature_matrix = []
+    signals_3d = np.asarray(signals_3d, dtype=np.float64)
+    n_records, n_samples, n_leads = signals_3d.shape
 
-    for i in range(n_records):
-        feat = extract_ecg_features(signals_3d[i], fs=fs)
-        feature_matrix.append(feat)
+    mean_val = np.mean(signals_3d, axis=1)
+    std_val = np.std(signals_3d, axis=1)
+    var_val = np.var(signals_3d, axis=1)
+    ptp_val = np.ptp(signals_3d, axis=1)
+    min_val = np.min(signals_3d, axis=1)
+    max_val = np.max(signals_3d, axis=1)
 
-    return np.stack(feature_matrix, axis=0)
+    skew_val = np.nan_to_num(stats.skew(signals_3d, axis=1), nan=0.0)
+    kurt_val = np.nan_to_num(stats.kurtosis(signals_3d, axis=1), nan=0.0)
+    rms_val = np.sqrt(np.mean(signals_3d ** 2, axis=1))
+
+    zero_crossings = np.sum(np.diff(signals_3d > 0, axis=1), axis=1)
+    zcr = zero_crossings / max(n_samples, 1)
+
+    freqs = np.fft.rfftfreq(n_samples, d=1.0 / fs)
+    fft_vals = np.abs(np.fft.rfft(signals_3d, axis=1)) ** 2
+
+    low_band_mask = (freqs >= 0.5) & (freqs <= 5.0)
+    mid_band_mask = (freqs > 5.0) & (freqs <= 25.0)
+
+    total_power = np.sum(fft_vals, axis=1) + 1e-10
+    low_band_energy = np.sum(fft_vals[:, low_band_mask, :], axis=1) / total_power
+    mid_band_energy = np.sum(fft_vals[:, mid_band_mask, :], axis=1) / total_power
+
+    # Stack to (N, n_leads, 12_features) so lead 0's 12 features are contiguous, etc.
+    stacked = np.stack(
+        [
+            mean_val,
+            std_val,
+            var_val,
+            ptp_val,
+            min_val,
+            max_val,
+            skew_val,
+            kurt_val,
+            rms_val,
+            zcr,
+            low_band_energy,
+            mid_band_energy,
+        ],
+        axis=-1,
+    )
+    return stacked.reshape(n_records, n_leads * 12).astype(np.float32)

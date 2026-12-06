@@ -11,6 +11,7 @@ from cardioai.preprocessing.filters import (
     z_score_normalize,
     assess_signal_integrity,
     preprocess_ecg,
+    preprocess_batch,
 )
 from cardioai.preprocessing.features import (
     extract_lead_features,
@@ -24,6 +25,7 @@ __all__ = [
     "z_score_normalize",
     "assess_signal_integrity",
     "preprocess_ecg",
+    "preprocess_batch",
     "extract_lead_features",
     "extract_ecg_features",
     "extract_features_batch",
