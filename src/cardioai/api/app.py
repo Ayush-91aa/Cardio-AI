@@ -15,13 +15,15 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 import wfdb
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from scipy import signal as scipy_signal
 
 _SRC_DIR = Path(__file__).resolve().parent.parent.parent
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
+
+from cardioai.api.narrator import answer_followup_question, build_plain_narrative
 
 from cardioai.data.loader import load_ptbxl_record, reorder_leads_to_standard
 from cardioai.data.ptbxl_schema import (
@@ -159,7 +161,7 @@ def _format_diagnosis_response(
         for idx, lead_name in enumerate(STANDARD_12_LEADS)
     }
 
-    return {
+    payload = {
         "ecg_id": report.ecg_id,
         "status": report.status,
         "backend_type": report.backend_type,
@@ -178,6 +180,11 @@ def _format_diagnosis_response(
         "leads": list(STANDARD_12_LEADS),
         "waveforms": leads_waveform,
     }
+    payload["narrative"] = {
+        "en": build_plain_narrative(payload, language="en"),
+        "hinglish": build_plain_narrative(payload, language="hinglish"),
+    }
+    return payload
 
 
 @app.get("/")
@@ -367,24 +374,27 @@ async def predict_uploaded_ecg(
             image_quality_dict = dig_res.image_quality.to_dict()
 
             if not dig_res.image_quality.is_usable or dig_res.signal_100hz is None:
-                return JSONResponse(
-                    content={
-                        "ecg_id": None,
-                        "status": "REJECTED_POOR_IMAGE",
-                        "backend_type": get_router().backend_type,
-                        "detected_conditions": [],
-                        "primary_summary": "Photo Rejected — Please retake a clearer ECG photo",
-                        "image_quality": image_quality_dict,
-                        "signal_quality": None,
-                        "metadata": {"source": source_name, "ground_truth": "Uploaded ECG Photo"},
-                        "assessments": {},
-                        "primary_explanation": None,
-                        "sampling_rate": 100.0,
-                        "n_samples": 0,
-                        "leads": list(STANDARD_12_LEADS),
-                        "waveforms": {},
-                    }
-                )
+                rejected_payload = {
+                    "ecg_id": None,
+                    "status": "REJECTED_POOR_IMAGE",
+                    "backend_type": get_router().backend_type,
+                    "detected_conditions": [],
+                    "primary_summary": "Photo Rejected — Please retake a clearer ECG photo",
+                    "image_quality": image_quality_dict,
+                    "signal_quality": None,
+                    "metadata": {"source": source_name, "ground_truth": "Uploaded ECG Photo"},
+                    "assessments": {},
+                    "primary_explanation": None,
+                    "sampling_rate": 100.0,
+                    "n_samples": 0,
+                    "leads": list(STANDARD_12_LEADS),
+                    "waveforms": {},
+                }
+                rejected_payload["narrative"] = {
+                    "en": build_plain_narrative(rejected_payload, language="en"),
+                    "hinglish": build_plain_narrative(rejected_payload, language="hinglish"),
+                }
+                return JSONResponse(content=rejected_payload)
             std_sig = dig_res.signal_100hz
 
         elif ".hea" in exts and ".dat" in exts:
@@ -455,4 +465,20 @@ async def predict_uploaded_ecg(
     payload = _format_diagnosis_response(std_sig, report, fs=100.0)
     if image_quality_dict is not None:
         payload["image_quality"] = image_quality_dict
+        payload["narrative"] = {
+            "en": build_plain_narrative(payload, language="en"),
+            "hinglish": build_plain_narrative(payload, language="hinglish"),
+        }
     return JSONResponse(content=payload)
+
+
+@app.post("/api/chat")
+def chat_about_ecg(body: Dict[str, Any] = Body(...)):
+    """Answers follow-up user questions grounded strictly in the analyzed ECG payload."""
+    question = str(body.get("question", "")).strip()
+    language = str(body.get("language", "en"))
+    diagnosis = body.get("diagnosis")
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+    reply = answer_followup_question(question=question, payload=diagnosis, language=language)
+    return {"reply": reply, "language": language}

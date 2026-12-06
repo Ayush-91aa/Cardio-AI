@@ -72,3 +72,21 @@ def test_fastapi_health_and_csv_upload():
     assert payload["status"] in {"DIAGNOSIS_READY", "UNCERTAIN_BORDERLINE", "ABSTAINED_POOR_QUALITY"}
     assert "signal_quality" in payload
     assert "waveforms" in payload
+    assert "narrative" in payload
+    assert "en" in payload["narrative"]
+    assert "hinglish" in payload["narrative"]
+
+    # Test grounded /api/chat follow-up in both Simple English and Hinglish
+    chat_en = client.post(
+        "/api/chat",
+        json={"question": "What do the highlighted leads mean?", "diagnosis": payload, "language": "en"},
+    )
+    assert chat_en.status_code == 200
+    assert len(chat_en.json()["reply"]) > 20
+
+    chat_hi = client.post(
+        "/api/chat",
+        json={"question": "Signal quality kaisi hai?", "diagnosis": payload, "language": "hinglish"},
+    )
+    assert chat_hi.status_code == 200
+    assert "quality" in chat_hi.json()["reply"].lower()
