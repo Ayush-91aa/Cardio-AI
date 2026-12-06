@@ -811,6 +811,16 @@
       const leadsToShow = showAll ? LEAD_ORDER : topLeads;
       const tempSal = pe.temporal_saliency || null;
 
+      // Compute shared physiological amplitude scale across all 12 leads (prevents tiny noise from looking huge)
+      const allAbs = [];
+      LEAD_ORDER.forEach(l => {
+        const arr = data.waveforms[l] || [];
+        for (let i = 0; i < arr.length; i += 2) allAbs.push(Math.abs(arr[i]));
+      });
+      allAbs.sort((a, b) => a - b);
+      const p99 = allAbs.length ? allAbs[Math.floor(allAbs.length * 0.99)] : 1.0;
+      const sharedHalfRange = Math.max(0.8, Math.min(2.8, p99 * 1.25));
+
       leadsToShow.forEach(lead => {
         const isTop = topSet.has(lead);
         const pct = pe.lead_attributions?.[lead];
@@ -824,7 +834,7 @@
           <canvas width="320" height="86"></canvas>
         `;
         grid.appendChild(box);
-        drawLeadCanvas(box.querySelector("canvas"), data.waveforms[lead], isTop, tempSal);
+        drawLeadCanvas(box.querySelector("canvas"), data.waveforms[lead], isTop, tempSal, sharedHalfRange);
       });
     }
 
@@ -846,34 +856,61 @@
       });
     }
 
-    function drawLeadCanvas(canvas, samples, isTop, tempSal) {
+    function drawLeadCanvas(canvas, samples, isTop, tempSal, sharedHalfRange = 1.5) {
       if (!samples || !samples.length) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cssW = canvas.clientWidth || 320;
+      const cssH = 92;
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
       const ctx = canvas.getContext("2d");
-      const w = canvas.width, h = canvas.height;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const w = cssW, h = cssH;
       ctx.clearRect(0, 0, w, h);
 
+      // Standard ECG paper grid (pink minor + slightly stronger major lines)
       ctx.strokeStyle = "#fee2e2";
-      ctx.lineWidth = 1;
+      ctx.lineWidth = 0.8;
       for (let x = 0; x < w; x += 16) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
-      for (let y = 0; y < h; y += 14) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+      for (let y = 0; y < h; y += 15) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
 
+      // Subtle 0 mV baseline reference
+      const midY = h * 0.52;
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(0, midY);
+      ctx.lineTo(w, midY);
+      ctx.stroke();
+
+      // Subtle contiguous CNN temporal attention highlights
       if (tempSal && tempSal.length === samples.length) {
-        ctx.fillStyle = "rgba(239, 68, 68, 0.22)";
-        for (let i = 0; i < tempSal.length; i++) {
-          if (tempSal[i] >= 0.55) {
-            ctx.fillRect((i / tempSal.length) * w, 0, Math.max(w / tempSal.length, 1.5), h);
+        ctx.fillStyle = "rgba(239, 68, 68, 0.15)";
+        let inBand = false;
+        let bandStart = 0;
+        for (let i = 0; i <= tempSal.length; i++) {
+          const active = i < tempSal.length && tempSal[i] >= 0.65;
+          if (active && !inBand) {
+            inBand = true;
+            bandStart = i;
+          } else if (!active && inBand) {
+            inBand = false;
+            const x0 = (bandStart / tempSal.length) * w;
+            const bw = Math.max(((i - bandStart) / tempSal.length) * w, 2);
+            ctx.fillRect(x0, 0, bw, h);
           }
         }
       }
 
-      const minV = Math.min(...samples), maxV = Math.max(...samples);
-      const span = (maxV - minV) || 1;
-      ctx.strokeStyle = isTop ? "#b91c1c" : "#111827";
-      ctx.lineWidth = 1.4;
+      // Plot using shared physiological mV scale
+      const yScale = (h * 0.44) / Math.max(sharedHalfRange, 0.5);
+      ctx.strokeStyle = isTop ? "#b91c1c" : "#0f172a";
+      ctx.lineWidth = 1.35;
+      ctx.lineJoin = "round";
       ctx.beginPath();
       for (let i = 0; i < samples.length; i++) {
         const x = (i / (samples.length - 1)) * w;
-        const y = h - 7 - ((samples[i] - minV) / span) * (h - 14);
+        const y = Math.max(3, Math.min(h - 3, midY - samples[i] * yScale));
         if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       }
       ctx.stroke();

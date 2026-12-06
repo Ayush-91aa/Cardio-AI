@@ -64,7 +64,7 @@ class CardioAIMainRouter:
         self,
         experts: Dict[str, Any],
         normal_cutoff: float = 0.35,
-        borderline_margin: float = 0.08,
+        borderline_margin: float = 0.05,
         backend_type: str = "Baseline Logistic Regression",
     ):
         if not experts:
@@ -192,17 +192,18 @@ class CardioAIMainRouter:
 
             prob = float(explanation.mi_probability)
             is_pos = prob >= thr
+            is_borderline = (not is_pos) and (prob >= max(thr - self.borderline_margin, 0.05))
 
-            if prob >= max(thr + 0.12, 0.65):
+            if prob >= min(max(thr + 0.15, 0.65), 0.95):
                 risk_cat = "High Risk"
-            elif is_pos or (prob >= thr - self.borderline_margin):
+            elif is_pos or is_borderline:
                 risk_cat = "Moderate / Borderline"
             else:
                 risk_cat = "Low Risk"
 
             if is_pos:
                 detected.append(disease)
-            elif prob >= (thr - self.borderline_margin):
+            elif is_borderline:
                 borderline_hits.append(disease)
 
             assessments[disease] = DiseaseAssessment(
@@ -219,26 +220,22 @@ class CardioAIMainRouter:
 
         detected.sort(key=lambda d: assessments[d].probability, reverse=True)
 
-        # 3. Aggregate Unified Clinical Verdict
-        max_prob = max(a.probability for a in assessments.values())
+        # 3. Aggregate Unified Clinical Verdict anchored to per-class calibrated thresholds
         if detected:
             status = "DIAGNOSIS_READY"
             summary_parts = [f"{d} ({assessments[d].probability * 100:.1f}%)" for d in detected]
             primary_summary = "Detected Pattern(s): " + ", ".join(summary_parts)
-        elif max_prob < self.normal_cutoff and not borderline_hits:
+        elif borderline_hits:
+            status = "UNCERTAIN_BORDERLINE"
+            primary_summary = (
+                "Uncertain / Borderline findings near threshold for: "
+                + ", ".join(borderline_hits)
+                + ". Recommend clinical review."
+            )
+        else:
             status = "DIAGNOSIS_READY"
             detected = ["NORM"]
             primary_summary = "NORM — Normal ECG (No major pathological superclass detected)"
-        else:
-            status = "UNCERTAIN_BORDERLINE"
-            if borderline_hits:
-                primary_summary = (
-                    "Uncertain / Borderline findings near threshold for: "
-                    + ", ".join(borderline_hits)
-                    + ". Recommend clinical review."
-                )
-            else:
-                primary_summary = "Uncertain / Ambiguous ECG pattern. Recommend clinical review."
 
         return MainDiagnosisReport(
             ecg_id=ecg_id,

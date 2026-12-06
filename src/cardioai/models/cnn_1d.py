@@ -199,6 +199,8 @@ class CardioAICNNExpert:
         model: ECGResNet1D,
         target_superclass: str = "MI",
         optimal_threshold: float = 0.5,
+        platt_a: float = 1.0,
+        platt_b: float = 0.0,
         device: Optional[torch.device] = None,
     ):
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -206,16 +208,31 @@ class CardioAICNNExpert:
         self.model.eval()
         self.target_superclass = target_superclass
         self.optimal_threshold = float(optimal_threshold)
+        self.platt_a = float(platt_a)
+        self.platt_b = float(platt_b)
         self.normalize_signals = False
 
+    def _calibrate_logit(self, logit: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.platt_a * logit + self.platt_b)
+
     def predict_signal_proba(self, raw_signal: np.ndarray, fs: float = 100.0) -> float:
-        """Preprocesses raw (T, 12) signal and returns probability of target_superclass."""
+        """Preprocesses raw (T, 12) signal and returns calibrated probability of target_superclass."""
         clean_sig, _ = preprocess_ecg(raw_signal, fs=fs, normalize=False)
         tensor = torch.from_numpy(clean_sig.T[None, :, :]).float().to(self.device)
         with torch.no_grad():
             logit = self.model(tensor).squeeze()
-            prob = float(torch.sigmoid(logit).item())
+            prob = float(self._calibrate_logit(logit).item())
         return prob
+
+    def predict_raw_and_calibrated(self, raw_signal: np.ndarray, fs: float = 100.0) -> Tuple[float, float]:
+        """Returns (raw_sigmoid_prob, platt_calibrated_prob) for diagnostics."""
+        clean_sig, _ = preprocess_ecg(raw_signal, fs=fs, normalize=False)
+        tensor = torch.from_numpy(clean_sig.T[None, :, :]).float().to(self.device)
+        with torch.no_grad():
+            logit = self.model(tensor).squeeze()
+            raw_p = float(torch.sigmoid(logit).item())
+            cal_p = float(self._calibrate_logit(logit).item())
+        return raw_p, cal_p
 
     def explain(
         self,
@@ -226,7 +243,8 @@ class CardioAICNNExpert:
     ) -> PredictionExplanation:
         """
         Computes Gradient x Input saliency across all 12 leads and 1,000 timesteps,
-        returning a PredictionExplanation with coronary territory & temporal attributions.
+        returning a PredictionExplanation with calibrated probability, coronary territory,
+        and temporal attributions.
         """
         if metadata is None:
             metadata = {}
@@ -237,7 +255,8 @@ class CardioAICNNExpert:
 
         self.model.zero_grad()
         logit = self.model(x).squeeze()
-        prob = float(torch.sigmoid(logit).item())
+        raw_prob = float(torch.sigmoid(logit).item())
+        prob = float(self._calibrate_logit(logit).item())
         logit.backward()
 
         # Gradient x Input attribution: shape (12, 1000)
@@ -277,9 +296,9 @@ class CardioAICNNExpert:
         else:
             pred_label = f"{self.target_superclass} Positive" if pred_class == 1 else f"Non-{self.target_superclass}"
 
-        if prob >= max(self.optimal_threshold + 0.15, 0.65):
+        if prob >= min(max(self.optimal_threshold + 0.15, 0.65), 0.95):
             risk_cat = "High Risk"
-        elif prob >= min(self.optimal_threshold, 0.40):
+        elif prob >= self.optimal_threshold or prob >= max(self.optimal_threshold - 0.05, 0.05):
             risk_cat = "Moderate / Borderline"
         else:
             risk_cat = "Low Risk"
@@ -301,7 +320,11 @@ class CardioAICNNExpert:
             territory_attributions=territory_attributions,
             top_contributing_leads=top_leads,
             dominant_territory=dominant_territory,
-            metadata={**metadata, "temporal_saliency": temp_smooth.tolist()},
+            metadata={
+                **metadata,
+                "raw_probability": raw_prob,
+                "temporal_saliency": temp_smooth.tolist(),
+            },
         )
         return expl
 
@@ -312,6 +335,8 @@ class CardioAICNNExpert:
             "model_state_dict": self.model.cpu().state_dict(),
             "target_superclass": self.target_superclass,
             "optimal_threshold": self.optimal_threshold,
+            "platt_a": self.platt_a,
+            "platt_b": self.platt_b,
             "test_metrics": test_metrics or {},
             "arch": "ECGResNet1D",
             "base_channels": getattr(self.model, "base_channels", 48),
@@ -331,6 +356,8 @@ class CardioAICNNExpert:
             model=model,
             target_superclass=payload.get("target_superclass", "MI"),
             optimal_threshold=float(payload.get("optimal_threshold", 0.5)),
+            platt_a=float(payload.get("platt_a", 1.0)),
+            platt_b=float(payload.get("platt_b", 0.0)),
             device=dev,
         )
 
@@ -408,19 +435,124 @@ def build_or_load_signal_cache(
     }
 
 
-def _eval_loader(model: nn.Module, loader: DataLoader, device: torch.device) -> Tuple[np.ndarray, np.ndarray]:
+def _eval_loader_logits(model: nn.Module, loader: DataLoader, device: torch.device) -> Tuple[np.ndarray, np.ndarray]:
     model.eval()
-    probs_list = []
+    logits_list = []
     targets_list = []
     with torch.no_grad():
         for xb, yb in loader:
             xb = xb.to(device, non_blocking=True)
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                 logits = model(xb).squeeze(-1)
-                probs = torch.sigmoid(logits)
-            probs_list.append(probs.cpu().numpy())
+            logits_list.append(logits.float().cpu().numpy())
             targets_list.append(yb.numpy())
-    return np.concatenate(probs_list), np.concatenate(targets_list)
+    return np.concatenate(logits_list).astype(np.float64), np.concatenate(targets_list)
+
+
+def _eval_loader(model: nn.Module, loader: DataLoader, device: torch.device) -> Tuple[np.ndarray, np.ndarray]:
+    logits, targets = _eval_loader_logits(model, loader, device)
+    probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+    return probs, targets
+
+
+def fit_platt_scaling(val_logits: np.ndarray, val_targets: np.ndarray) -> Tuple[float, float]:
+    """
+    Fits logistic Platt scaling (p_cal = sigmoid(a * logit + b)) on Validation Fold 8
+    to remove pos_weight probability inflation while strictly preserving ROC-AUC ranking.
+    """
+    from scipy.optimize import minimize
+
+    z = np.asarray(val_logits, dtype=np.float64)
+    y = np.asarray(val_targets, dtype=np.float64)
+
+    def _nll(params):
+        a, b = params
+        lin = np.clip(a * z + b, -30.0, 30.0)
+        loss = np.mean(np.logaddexp(0.0, lin) - y * lin)
+        reg = 1e-4 * ((a - 1.0) ** 2 + b ** 2)
+        return float(loss + reg)
+
+    res = minimize(_nll, x0=[1.0, 0.0], bounds=[(0.1, 10.0), (-10.0, 10.0)], method="L-BFGS-B")
+    return float(res.x[0]), float(res.x[1])
+
+
+def calibrate_saved_cnn_experts(diseases: Optional[List[str]] = None) -> Dict[str, Dict[str, Any]]:
+    """
+    Fits Platt scaling (a, b) and optimal F1 thresholds on Validation Fold 8 for all
+    saved 1D-ResNet checkpoints, then reports before/after metrics on Held-Out Folds 9-10.
+    """
+    from sklearn.metrics import brier_score_loss
+
+    if diseases is None:
+        diseases = list(EXPERT_DISEASES)
+
+    repo_root = Path(__file__).resolve().parent.parent.parent.parent
+    models_dir = repo_root / "models" / "saved"
+    bundle = build_or_load_signal_cache()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    folds = bundle["strat_folds"]
+
+    summary: Dict[str, Dict[str, Any]] = {}
+    print("\n" + "=" * 78)
+    print(" CardioAI - Fold-8 Platt Calibration & Threshold Optimization")
+    print("=" * 78)
+
+    for dis in diseases:
+        ckpt_path = models_dir / f"{dis.lower()}_cnn.pt"
+        if not ckpt_path.is_file():
+            continue
+
+        expert = CardioAICNNExpert.load(ckpt_path, device=device)
+        col_idx = bundle["superclasses"].index(dis)
+        y_all = bundle["Y_labels"][:, col_idx]
+
+        val_ds = ECGWaveformDataset(bundle["X_signals"][folds == 8], y_all[folds == 8], augment=False)
+        test_ds = ECGWaveformDataset(bundle["X_signals"][np.isin(folds, [9, 10])], y_all[np.isin(folds, [9, 10])], augment=False)
+        val_loader = DataLoader(val_ds, batch_size=256, shuffle=False)
+        test_loader = DataLoader(test_ds, batch_size=256, shuffle=False)
+
+        val_logits, val_targets = _eval_loader_logits(expert.model, val_loader, device)
+        test_logits, test_targets = _eval_loader_logits(expert.model, test_loader, device)
+
+        raw_test_probs = 1.0 / (1.0 + np.exp(-np.clip(test_logits, -30.0, 30.0)))
+        raw_brier = float(brier_score_loss(test_targets, raw_test_probs))
+        raw_neg_20_45 = float(np.mean((raw_test_probs[test_targets == 0] >= 0.20) & (raw_test_probs[test_targets == 0] <= 0.45)) * 100.0)
+
+        a, b = fit_platt_scaling(val_logits, val_targets)
+        cal_val_probs = 1.0 / (1.0 + np.exp(-np.clip(a * val_logits + b, -30.0, 30.0)))
+        cal_test_probs = 1.0 / (1.0 + np.exp(-np.clip(a * test_logits + b, -30.0, 30.0)))
+
+        # Tune per-class optimal F1 threshold strictly on calibrated Validation Fold 8
+        best_thr = 0.5
+        best_f1 = -1.0
+        for thr in np.linspace(0.25, 0.70, 46):
+            score = f1_score(val_targets, (cal_val_probs >= thr).astype(int), zero_division=0)
+            if score > best_f1:
+                best_f1 = score
+                best_thr = round(float(thr), 4)
+
+        cal_test_preds = (cal_test_probs >= best_thr).astype(int)
+        metrics = compute_clinical_metrics(test_targets, cal_test_preds, cal_test_probs)
+        metrics["optimal_threshold"] = best_thr
+        metrics["platt_a"] = round(a, 4)
+        metrics["platt_b"] = round(b, 4)
+        cal_brier = float(brier_score_loss(test_targets, cal_test_probs))
+        cal_neg_20_45 = float(np.mean((cal_test_probs[test_targets == 0] >= 0.20) & (cal_test_probs[test_targets == 0] <= 0.45)) * 100.0)
+
+        expert.platt_a = a
+        expert.platt_b = b
+        expert.optimal_threshold = best_thr
+        expert.save(ckpt_path, test_metrics=metrics)
+
+        print(
+            f"{dis:<5} | a={a:.3f} b={b:+.3f} | Thr={best_thr:.2f} | "
+            f"Brier {raw_brier:.4f}->{cal_brier:.4f} | Neg[20-45%] {raw_neg_20_45:.1f}%->{cal_neg_20_45:.1f}% | "
+            f"Test F1={metrics['f1_score']:.4f} AUC={metrics['roc_auc']:.4f}"
+        )
+        summary[dis] = metrics
+
+    print("=" * 78)
+    return summary
 
 
 def train_cnn_expert(
@@ -514,21 +646,27 @@ def train_cnn_expert(
     if best_state is not None:
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
 
-    # Tune threshold on Validation Fold 8
-    val_probs, val_targets = _eval_loader(model, val_loader, device)
+    # Calibrate logits with Platt scaling on Validation Fold 8 and tune threshold
+    val_logits, val_targets = _eval_loader_logits(model, val_loader, device)
+    platt_a, platt_b = fit_platt_scaling(val_logits, val_targets)
+    val_probs = 1.0 / (1.0 + np.exp(-np.clip(platt_a * val_logits + platt_b, -30.0, 30.0)))
+
     best_thr = 0.5
     best_f1 = -1.0
-    for thr in np.linspace(0.25, 0.75, 51):
+    for thr in np.linspace(0.25, 0.70, 46):
         f1 = f1_score(val_targets, (val_probs >= thr).astype(int), zero_division=0)
         if f1 > best_f1:
             best_f1 = f1
             best_thr = round(float(thr), 4)
 
     # Final evaluation strictly on Held-Out Test Folds 9-10
-    test_probs, test_targets = _eval_loader(model, test_loader, device)
+    test_logits, test_targets = _eval_loader_logits(model, test_loader, device)
+    test_probs = 1.0 / (1.0 + np.exp(-np.clip(platt_a * test_logits + platt_b, -30.0, 30.0)))
     test_preds = (test_probs >= best_thr).astype(int)
     metrics = compute_clinical_metrics(test_targets, test_preds, test_probs)
     metrics["optimal_threshold"] = best_thr
+    metrics["platt_a"] = round(platt_a, 4)
+    metrics["platt_b"] = round(platt_b, 4)
     metrics["train_seconds"] = round(time.time() - t0, 1)
 
     print_clinical_report(
@@ -541,6 +679,8 @@ def train_cnn_expert(
         model=model,
         target_superclass=target_disease,
         optimal_threshold=best_thr,
+        platt_a=platt_a,
+        platt_b=platt_b,
         device=device,
     )
 
@@ -601,13 +741,16 @@ def train_all_cnn_experts(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="CardioAI 1D-ResNet Deep Learning Trainer")
     parser.add_argument("--all-experts", action="store_true", help="Train MI, STTC, CD, HYP 1D-ResNet models")
+    parser.add_argument("--calibrate-only", action="store_true", help="Fit Fold-8 Platt scaling on saved CNN checkpoints")
     parser.add_argument("--disease", type=str, default="MI", help="Single disease to train")
     parser.add_argument("--epochs", type=int, default=18, help="Max training epochs per model")
     parser.add_argument("--batch-size", type=int, default=128, help="Batch size")
     parser.add_argument("--rebuild-cache", action="store_true", help="Force rebuild waveform cache")
     args = parser.parse_args()
 
-    if args.all_experts:
+    if args.calibrate_only:
+        calibrate_saved_cnn_experts()
+    elif args.all_experts:
         train_all_cnn_experts(
             epochs=args.epochs,
             batch_size=args.batch_size,

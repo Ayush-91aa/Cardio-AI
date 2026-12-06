@@ -1,13 +1,20 @@
 """
-CardioAI - ECG Image Quality Gate & 3x4 Printout Digitizer (Experimental)
-==========================================================================
-Evaluates uploaded ECG photos (.jpg, .png) for capture quality BEFORE running
-clinical inference. Rejects blurry, poorly lit, glary, tilted, low-resolution,
-or non-ECG photos with clear, actionable feedback for the user.
+CardioAI - ECG Image Quality Gate & 3x4 Printout Digitizer (Calibrated)
+=======================================================================
+Evaluates uploaded ECG photos (.jpg, .png) for optical capture quality BEFORE
+running clinical inference. Rejects blurry, dark, glary, tilted, low-res, or
+noisy extractions with clear, actionable feedback.
 
-If the photo passes the Image Quality Gate, extracts 12-lead waveforms from
-standard 3x4 hospital ECG layouts (I..III, aVR..aVF, V1..V6), aligns them to
-100 Hz (1000 x 12), and passes them to CardioAIMainRouter.
+For valid 3x4 hospital ECG printouts (I..III, aVR..aVF, V1..V6):
+  1. Removes pink/red/orange graph gridlines via color-channel isolation.
+  2. Auto-detects 5mm major grid spacing (10 mm/mV vertical scale calibration)
+     and locates the 3 horizontal waveform baseline rows directly.
+  3. Strips disconnected lead text labels ("I", "aVR", "V1", etc.) and applies
+     morphological cleanup + sub-pixel intensity-weighted centerline tracking.
+  4. Resamples via linear interpolation (no FFT Gibbs ringing), cross-fades 2.5s
+     segments smoothly to 10s (1000 samples at 100 Hz), and applies 0.5-40 Hz
+     Butterworth bandpass filtering matching model training preprocessing.
+  5. Computes extraction SNR (dB) and rejects distorted traces.
 """
 
 from dataclasses import dataclass, field
@@ -20,6 +27,7 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage, signal as scipy_signal
 
 from cardioai.data.ptbxl_schema import STANDARD_12_LEADS
+from cardioai.preprocessing.filters import butterworth_bandpass_filter
 
 
 # Standard 3x4 hospital ECG grid arrangement (rows x cols)
@@ -71,7 +79,6 @@ def _estimate_skew_degrees(dark_mask: np.ndarray, max_angle: float = 12.0) -> fl
     small_img = Image.fromarray((dark_mask.astype(np.uint8) * 255)).resize((small_w, small_h), Image.BILINEAR)
     arr = np.asarray(small_img, dtype=np.float32) / 255.0
 
-    # Emphasize horizontal structure with vertical gradient
     horiz_edges = np.abs(np.diff(arr, axis=0, prepend=0.0))
 
     best_angle = 0.0
@@ -87,10 +94,15 @@ def _estimate_skew_degrees(dark_mask: np.ndarray, max_angle: float = 12.0) -> fl
     return best_angle
 
 
-def _extract_trace_mask(rgb: np.ndarray) -> np.ndarray:
+def _extract_trace_and_ink_weight(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Separates dark/black ECG waveform ink from pink/red/orange graph gridlines
     and white paper background.
+
+    Returns:
+      - trace_mask: boolean mask of dark waveform pixels (morphologically cleaned)
+      - ink_weight: non-negative darkness weight for sub-pixel centroiding
+      - grid_mask: boolean mask of pink/red ECG graph gridlines (for calibration)
     """
     r = rgb[:, :, 0].astype(np.float32)
     g = rgb[:, :, 1].astype(np.float32)
@@ -100,17 +112,78 @@ def _extract_trace_mask(rgb: np.ndarray) -> np.ndarray:
     max_ch = np.maximum(np.maximum(r, g), b)
     min_ch = np.minimum(np.minimum(r, g), b)
     saturation = max_ch - min_ch
+    red_excess = r - 0.5 * (g + b)
 
-    # Black/dark gray ECG ink has low luminance AND low color saturation
-    # Pink/red gridlines have higher R than G/B (high saturation or higher luminance)
-    local_bg = ndimage.median_filter(luminance, size=25)
-    contrast_drop = local_bg - luminance
+    # Pink/red gridlines: relatively bright and noticeably red-dominant
+    grid_mask = (red_excess > 12.0) & (luminance > 140.0) & (luminance < 248.0)
 
-    # Pixel belongs to waveform ink if sufficiently darker than local paper and not strongly colored red
-    is_neutral_dark = (luminance < 145.0) & (saturation < 65.0)
-    is_local_ink = (contrast_drop > 28.0) & ((r - np.maximum(g, b)) < 45.0)
-    mask = is_neutral_dark | is_local_ink
-    return mask
+    # Local paper brightness estimate (median filter suppresses thin ink lines)
+    local_bg = ndimage.median_filter(luminance, size=21)
+    contrast_drop = np.clip(local_bg - luminance, 0.0, 255.0)
+
+    # Neutral dark pixels (black/charcoal ink, not strongly red gridlines)
+    is_neutral_dark = (luminance < 145.0) & (saturation < 60.0) & (red_excess < 30.0)
+    is_local_ink = (contrast_drop > 32.0) & (red_excess < 35.0)
+    raw_mask = is_neutral_dark | is_local_ink
+
+    # Remove isolated 1-pixel speckles while preserving continuous 1-2px ECG strokes
+    # Bridge tiny 1px breaks with light closing only if needed, then prune tiny specks
+    labeled, num_comp = ndimage.label(raw_mask, structure=np.ones((3, 3), dtype=int))
+    if num_comp > 0:
+        sizes = ndimage.sum(raw_mask, labeled, range(1, num_comp + 1))
+        keep = np.zeros(num_comp + 1, dtype=bool)
+        for idx, sz in enumerate(sizes, start=1):
+            if sz >= 5:
+                keep[idx] = True
+        clean_mask = keep[labeled]
+    else:
+        clean_mask = raw_mask
+
+    ink_weight = np.where(clean_mask, np.maximum(contrast_drop, 255.0 - luminance), 0.0)
+    return clean_mask, ink_weight.astype(np.float32), grid_mask
+
+
+def _estimate_major_grid_px(rgb: np.ndarray, grid_mask: np.ndarray) -> Optional[float]:
+    """
+    Estimates the pixel spacing of 5mm major gridlines (0.5 mV at 10 mm/mV)
+    from the vertical projection of strong pink/red major gridlines via autocorrelation.
+    Returns None if no regular grid structure is detected.
+    """
+    if float(np.mean(grid_mask)) < 0.005:
+        return None
+
+    r = rgb[:, :, 0].astype(np.float32)
+    g = rgb[:, :, 1].astype(np.float32)
+    b = rgb[:, :, 2].astype(np.float32)
+    red_excess = r - 0.5 * (g + b)
+
+    # Isolate the stronger major gridlines (darker/redder than fine 1mm minor lines)
+    grid_vals = red_excess[grid_mask]
+    major_thresh = float(np.percentile(grid_vals, 85))
+    major_mask = grid_mask & (red_excess >= max(major_thresh - 1.0, 35.0))
+    target_mask = major_mask if float(np.mean(major_mask)) >= 0.001 else grid_mask
+
+    row_proj = np.mean(target_mask, axis=1).astype(np.float32)
+    row_proj = row_proj - np.mean(row_proj)
+    if float(np.std(row_proj)) < 1e-4:
+        return None
+
+    acf = np.correlate(row_proj, row_proj, mode="full")[len(row_proj) - 1 :]
+    acf = acf / (acf[0] + 1e-8)
+
+    lo = 25
+    hi = min(130, len(acf) // 3)
+    if hi <= lo + 2:
+        return None
+
+    window = acf[lo:hi]
+    peaks, props = scipy_signal.find_peaks(window, height=0.25, distance=18)
+    if len(peaks) == 0:
+        return None
+
+    # Prefer fundamental major-grid spacing (first strong peak or highest peak)
+    best_peak = peaks[int(np.argmax(props["peak_heights"]))]
+    return float(lo + best_peak)
 
 
 def assess_ecg_image_quality(
@@ -119,10 +192,10 @@ def assess_ecg_image_quality(
     min_height: int = 400,
     min_blur_var: float = 45.0,
     max_skew_deg: float = 7.0,
-) -> Tuple[ImageQualityReport, np.ndarray]:
+) -> Tuple[ImageQualityReport, np.ndarray, np.ndarray, np.ndarray]:
     """
     Runs comprehensive optical & layout quality checks on an uploaded ECG photo.
-    Returns (ImageQualityReport, binary_trace_mask).
+    Returns (ImageQualityReport, binary_trace_mask, ink_weight, grid_mask).
     """
     h, w = rgb.shape[:2]
     rejection_reasons: List[str] = []
@@ -137,10 +210,12 @@ def assess_ecg_image_quality(
         )
 
     # 2. Focus / Blur check via Laplacian variance (normalized to standard 1000px scale)
-    # Resize to standard width for scale-invariant blur measurement
     target_w = 1000
     target_h = max(int(round(h * (target_w / max(w, 1)))), 100)
-    gray_scaled = np.asarray(Image.fromarray(gray.astype(np.uint8)).resize((target_w, target_h), Image.BILINEAR), dtype=np.float32)
+    gray_scaled = np.asarray(
+        Image.fromarray(gray.astype(np.uint8)).resize((target_w, target_h), Image.BILINEAR),
+        dtype=np.float32,
+    )
     lap = ndimage.laplace(gray_scaled)
     blur_variance = float(np.var(lap))
     if blur_variance < min_blur_var:
@@ -153,7 +228,6 @@ def assess_ecg_image_quality(
     glare_pct = float(np.mean(gray > 248.0) * 100.0)
     dark_pct = float(np.mean(gray < 45.0) * 100.0)
 
-    # Check uneven illumination across 4x4 spatial blocks
     block_means = []
     bh, bw = max(h // 4, 1), max(w // 4, 1)
     for r_i in range(4):
@@ -168,7 +242,6 @@ def assess_ecg_image_quality(
             f"Photo is too dark (brightness={mean_brightness:.0f}/255). Take the photo in bright, even lighting."
         )
     if glare_pct > 75.0 and mean_brightness > 242.0:
-        # Pure blank white image or extreme washed-out overexposure
         pass
     elif mean_brightness > 248.0:
         rejection_reasons.append("Photo appears washed out / overexposed. Avoid flash glare.")
@@ -181,7 +254,7 @@ def assess_ecg_image_quality(
         warnings.append("Moderate uneven lighting detected; trace accuracy may be slightly reduced.")
 
     # 4. Extract dark ECG ink mask & verify ECG content exists
-    trace_mask = _extract_trace_mask(rgb)
+    trace_mask, ink_weight, grid_mask = _extract_trace_and_ink_weight(rgb)
     ink_pct = float(np.mean(trace_mask) * 100.0)
     if ink_pct < 0.15:
         rejection_reasons.append(
@@ -192,9 +265,9 @@ def assess_ecg_image_quality(
             f"Too much dark background or clutter ({ink_pct:.1f}% dark pixels). Crop tightly to the white/pink ECG paper."
         )
 
-    # 5. Skew / Tilt check (only meaningful if traces exist)
+    # 5. Skew / Tilt check
     skew_deg = 0.0
-    if ink_pct >= 0.15 and ink_pct <= 38.0:
+    if 0.15 <= ink_pct <= 38.0:
         skew_deg = _estimate_skew_degrees(trace_mask)
         if abs(skew_deg) > max_skew_deg:
             rejection_reasons.append(
@@ -203,7 +276,6 @@ def assess_ecg_image_quality(
         elif abs(skew_deg) > 3.5:
             warnings.append(f"Slight camera tilt detected (~{abs(skew_deg):.1f}°).")
 
-    # Composite quality score [0..1]
     sharp_score = min(blur_variance / 180.0, 1.0)
     light_score = max(0.0, 1.0 - (shadow_contrast / 120.0))
     tilt_score = max(0.0, 1.0 - (abs(skew_deg) / 10.0))
@@ -237,50 +309,155 @@ def assess_ecg_image_quality(
             "trace_ink_pct": round(ink_pct, 2),
         },
     )
-    return report, trace_mask
+    return report, trace_mask, ink_weight, grid_mask
 
 
-def _trace_cell_waveform(cell_mask: np.ndarray, target_len: int = 250) -> Tuple[np.ndarray, float]:
+def _locate_3x4_rows_and_cols(
+    trace_mask: np.ndarray,
+    grid_mask: np.ndarray,
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
     """
-    Extracts a 1D voltage curve from a cropped binary lead panel (H_cell, W_cell).
-    Uses continuity-aware column tracking and ignores tiny isolated text blobs.
-    Returns (curve_mv, coverage_ratio).
+    Locates the 3 horizontal waveform row bounds and 4 column bounds.
+    Uses row-wise baseline ink density peaks so cell centers align cleanly
+    regardless of outer paper margins or QRS peak heights.
+    """
+    h, w = trace_mask.shape
+
+    # Smooth row density to find the 3 baseline peaks
+    row_density = ndimage.gaussian_filter1d(np.mean(trace_mask, axis=1).astype(np.float32), sigma=max(h * 0.015, 4.0))
+    min_dist = max(int(h * 0.18), 30)
+    peaks, props = scipy_signal.find_peaks(row_density, distance=min_dist, prominence=float(np.max(row_density)) * 0.12)
+
+    if len(peaks) >= 3:
+        # Take the top 3 strongest peaks (if 4th rhythm strip exists, ignore lowest or pick 3 evenly spaced)
+        if len(peaks) == 4:
+            # Top 3 rows of 3x4 + rhythm strip at bottom
+            row_centers = sorted([int(p) for p in peaks[:3]])
+        else:
+            top3_idx = np.argsort(props["prominences"])[-3:]
+            row_centers = sorted([int(peaks[i]) for i in top3_idx])
+
+        row_step = float(row_centers[2] - row_centers[0]) / 2.0
+        half_row = int(round(row_step * 0.48))
+        row_bounds = [
+            (max(0, cy - half_row), min(h, cy + half_row))
+            for cy in row_centers
+        ]
+    else:
+        # Fallback to ink bounding box
+        ys = np.where(trace_mask)[0]
+        y_min = max(0, int(np.min(ys)) - 10)
+        y_max = min(h, int(np.max(ys)) + 10)
+        row_h = (y_max - y_min) // 3
+        row_bounds = [(y_min + r * row_h, y_min + (r + 1) * row_h) for r in range(3)]
+
+    # Locate horizontal waveform span (across all 4 columns)
+    col_ink = np.sum(trace_mask, axis=0)
+    active_xs = np.where(col_ink > 0)[0]
+    x_min = max(0, int(active_xs[0])) if len(active_xs) else 0
+    x_max = min(w, int(active_xs[-1]) + 1) if len(active_xs) else w
+
+    total_w = max(x_max - x_min, 4)
+    col_step = total_w / 4.0
+    col_bounds = [
+        (int(round(x_min + c * col_step)), int(round(x_min + (c + 1) * col_step)))
+        for c in range(4)
+    ]
+    return row_bounds, col_bounds
+
+
+def _remove_disconnected_labels(cell_mask: np.ndarray) -> np.ndarray:
+    """
+    Removes disconnected text glyphs (e.g., "I", "aVR", "V1") in the cell
+    while preserving the continuous ECG waveform trace.
+    """
+    h, w = cell_mask.shape
+    labeled, num_comp = ndimage.label(cell_mask, structure=np.ones((3, 3), dtype=int))
+    if num_comp <= 1:
+        return cell_mask
+
+    slices = ndimage.find_objects(labeled)
+    clean_mask = np.zeros_like(cell_mask, dtype=bool)
+    max_width_span = 0
+    for idx, slc in enumerate(slices, start=1):
+        if slc is None:
+            continue
+        comp_w = slc[1].stop - slc[1].start
+        if comp_w > max_width_span:
+            max_width_span = comp_w
+
+    for idx, slc in enumerate(slices, start=1):
+        if slc is None:
+            continue
+        y_slc, x_slc = slc
+        comp_h = y_slc.stop - y_slc.start
+        comp_w = x_slc.stop - x_slc.start
+        # Exclude compact text glyphs sitting in the top-left label zone
+        in_label_corner = (y_slc.start < h * 0.28) and (x_slc.stop < w * 0.16)
+        is_short_glyph = comp_w < max(w * 0.10, 28) and comp_h < h * 0.25
+        if in_label_corner and is_short_glyph and max_width_span > w * 0.25:
+            continue
+        # Also keep components wide enough or aligned near the main signal trace
+        if comp_w >= 8 or comp_h >= h * 0.15:
+            clean_mask |= (labeled == idx)
+
+    return clean_mask if np.any(clean_mask) else cell_mask
+
+
+def _trace_cell_waveform(
+    cell_mask: np.ndarray,
+    cell_weight: np.ndarray,
+    px_per_mv: float,
+    target_len: int = 250,
+) -> Tuple[np.ndarray, float]:
+    """
+    Extracts a sub-pixel 1D ECG voltage curve from a cropped binary lead panel.
+    Uses weighted vertical centroiding around the continuous trace centerline,
+    linear interpolation (zero FFT ringing), and physical 10 mm/mV scaling.
     """
     h, w = cell_mask.shape
     if h < 16 or w < 30:
         return np.zeros(target_len, dtype=np.float32), 0.0
 
-    # Skip top 18% and leftmost 8% only if text labels sit there? Better: track across all columns
-    # but remove tiny disconnected small components (< 4 pixels)
-    labeled, num_comp = ndimage.label(cell_mask)
-    if num_comp > 0:
-        sizes = ndimage.sum(cell_mask, labeled, range(1, num_comp + 1))
-        clean_mask = np.zeros_like(cell_mask, dtype=bool)
-        for idx, sz in enumerate(sizes, start=1):
-            if sz >= 4:
-                clean_mask |= (labeled == idx)
-    else:
-        clean_mask = cell_mask
+    clean_mask = _remove_disconnected_labels(cell_mask)
+    active_cols = np.where(np.any(clean_mask, axis=0))[0]
+    if len(active_cols) < 15:
+        return np.zeros(target_len, dtype=np.float32), 0.0
 
-    y_coords = np.full(w, np.nan, dtype=np.float32)
-    # Estimate rough baseline median row from middle 80% of columns
+    # Trim leading/trailing empty margin inside the cell so 2.5s phase stays aligned
+    c_start, c_end = int(active_cols[0]), int(active_cols[-1]) + 1
+    clean_mask = clean_mask[:, c_start:c_end]
+    cell_weight = cell_weight[:, c_start:c_end]
+    w = clean_mask.shape[1]
+
     all_ys = np.where(clean_mask)[0]
     if len(all_ys) < 15:
         return np.zeros(target_len, dtype=np.float32), 0.0
+
+    # Baseline sits near the vertical median of trace pixels in the cell
     baseline_y = float(np.median(all_ys))
+    y_coords = np.full(w, np.nan, dtype=np.float32)
 
     prev_y = baseline_y
     for x in range(w):
         col_ys = np.where(clean_mask[:, x])[0]
         if len(col_ys) == 0:
             continue
-        # If multiple hits in one column (e.g. text label + wave), pick cluster closest to prev_y
-        if len(col_ys) > 8 and np.ptp(col_ys) > h * 0.35:
-            # Filter points within reasonable distance from prev_y
-            near = col_ys[np.abs(col_ys - prev_y) < h * 0.25]
+
+        # If wide vertical spread (rare residual text + wave), choose cluster closest to prev_y
+        if np.ptp(col_ys) > h * 0.30:
+            near = col_ys[np.abs(col_ys - prev_y) < h * 0.22]
             if len(near) > 0:
                 col_ys = near
-        y_val = float(np.median(col_ys))
+
+        # Sub-pixel intensity-weighted centroid
+        w_vals = cell_weight[col_ys, x]
+        w_sum = float(np.sum(w_vals))
+        if w_sum > 1e-5:
+            y_val = float(np.sum(col_ys * w_vals) / w_sum)
+        else:
+            y_val = float(np.median(col_ys))
+
         y_coords[x] = y_val
         prev_y = y_val
 
@@ -289,25 +466,75 @@ def _trace_cell_waveform(cell_mask: np.ndarray, target_len: int = 250) -> Tuple[
     if len(valid_idx) < 10:
         return np.zeros(target_len, dtype=np.float32), coverage
 
-    # Interpolate missing gaps linearly
-    interp_y = np.interp(np.arange(w), valid_idx, y_coords[valid_idx])
+    # Linear interpolation across horizontal pixel columns (no periodic FFT edge ringing)
+    interp_y = np.interp(np.arange(w, dtype=np.float32), valid_idx.astype(np.float32), y_coords[valid_idx])
 
-    # Convert pixel y (top=0) to relative amplitude (up is positive)
-    centered = np.median(interp_y) - interp_y
-    # Approximate standard ECG scale: panel height typically spans ~3.0 - 4.0 mV
-    mv_signal = (centered / max(float(h), 1.0)) * 3.5
+    # Convert pixel y (top=0) -> mV using calibrated px_per_mv (10 mm/mV)
+    # Subtract baseline median so resting baseline sits at 0.0 mV
+    centered_px = float(np.median(interp_y)) - interp_y
+    mv_raw = centered_px / max(px_per_mv, 1.0)
 
-    resampled = scipy_signal.resample(mv_signal, target_len).astype(np.float32)
-    return resampled, coverage
+    # Anti-aliased linear resampling to exact 2.5s @ 100 Hz = 250 samples
+    x_src = np.linspace(0.0, 1.0, len(mv_raw))
+    x_dst = np.linspace(0.0, 1.0, target_len)
+    seg_250 = np.interp(x_dst, x_src, mv_raw).astype(np.float32)
+    return seg_250, coverage
+
+
+def _smooth_tile_250_to_1000(seg_250: np.ndarray) -> np.ndarray:
+    """
+    Smoothly extends a 2.5s (250-sample) lead segment to 10s (1000 samples)
+    with a short 10-sample linear cross-fade at seam boundaries so no artificial
+    step-jump artifacts trigger false ST/QRS spikes during bandpass filtering.
+    """
+    # Remove any slight linear DC slope between start and end so endpoints meet smoothly
+    n = len(seg_250)
+    blend = 10
+    tile = seg_250.copy()
+    # Build 1000-sample waveform by overlapping seams smoothly
+    out = np.tile(tile, 4)[:1000].astype(np.float32)
+    for seam in (250, 500, 750):
+        left_val = out[seam - 1]
+        right_val = out[seam]
+        diff = right_val - left_val
+        if abs(diff) > 1e-4:
+            # Smoothly bridge the jump across +/- blend samples
+            for k in range(-blend, blend):
+                idx = seam + k
+                if 0 <= idx < 1000:
+                    weight = 0.5 * (k / blend)
+                    if k < 0:
+                        out[idx] += diff * (0.5 + weight)
+                    else:
+                        out[idx] -= diff * (0.5 - weight)
+    return out
+
+
+def _compute_extraction_snr_db(signal_1000x12: np.ndarray, fs: float = 100.0) -> float:
+    """
+    Estimates extracted waveform SNR (dB) as ratio of cardiac band power [0.5-25 Hz]
+    to residual high-frequency pixel-jitter noise power (25-45 Hz].
+    """
+    snrs = []
+    for ch in range(signal_1000x12.shape[1]):
+        x = signal_1000x12[:, ch].astype(np.float64)
+        if float(np.std(x)) < 1e-5:
+            continue
+        freqs, psd = scipy_signal.welch(x, fs=fs, nperseg=min(256, len(x)))
+        sig_p = float(np.sum(psd[(freqs >= 0.5) & (freqs <= 25.0)])) + 1e-12
+        noise_p = float(np.sum(psd[(freqs > 25.0) & (freqs <= 45.0)])) + 1e-12
+        snrs.append(10.0 * np.log10(sig_p / noise_p))
+    return float(np.median(snrs)) if snrs else 0.0
 
 
 def digitize_ecg_image(
     source: Union[bytes, Path, str, Image.Image],
-    min_lead_coverage: float = 0.60,
+    min_lead_coverage: float = 0.65,
+    min_extraction_snr_db: float = 4.0,
 ) -> ImageDigitizationResult:
     """
     Validates an uploaded ECG photo via the Image Quality Gate and, if valid,
-    digitizes a standard 3x4 12-lead layout into a 100 Hz (1000, 12) array.
+    digitizes a standard 3x4 12-lead layout into a 0.5-40 Hz filtered 100 Hz (1000, 12) array.
     """
     if isinstance(source, (bytes, bytearray)):
         pil_img = Image.open(io.BytesIO(source)).convert("RGB")
@@ -319,7 +546,7 @@ def digitize_ecg_image(
         raise ValueError("Unsupported image input type.")
 
     rgb = np.asarray(pil_img, dtype=np.uint8)
-    quality_report, trace_mask = assess_ecg_image_quality(rgb)
+    quality_report, trace_mask, ink_weight, grid_mask = assess_ecg_image_quality(rgb)
 
     if not quality_report.is_usable:
         return ImageDigitizationResult(
@@ -327,55 +554,39 @@ def digitize_ecg_image(
             signal_100hz=None,
         )
 
-    # Locate bounding box of the ECG grid / trace area
-    ys, xs = np.where(trace_mask)
-    if len(ys) < 50:
-        quality_report.is_usable = False
-        quality_report.grade = "REJECTED"
-        quality_report.rejection_reasons.append("Could not locate ECG trace region in image.")
-        return ImageDigitizationResult(image_quality=quality_report, signal_100hz=None)
+    row_bounds, col_bounds = _locate_3x4_rows_and_cols(trace_mask, grid_mask)
 
-    y_min, y_max = int(np.percentile(ys, 1)), int(np.percentile(ys, 99))
-    x_min, x_max = int(np.percentile(xs, 1)), int(np.percentile(xs, 99))
-
-    # Add tiny safe padding
-    h_img, w_img = trace_mask.shape
-    y_min = max(0, y_min - 8)
-    y_max = min(h_img, y_max + 8)
-    x_min = max(0, x_min - 8)
-    x_max = min(w_img, x_max + 8)
-
-    roi_mask = trace_mask[y_min:y_max, x_min:x_max]
-    roi_h, roi_w = roi_mask.shape
-
-    # Check if there is a 4th rhythm strip row at the bottom using horizontal ink density
-    row_density = np.mean(roi_mask, axis=1)
-    # Standard 3x4 takes 3 equal rows; if 4 distinct horizontal bands exist, use top 75% for 3x4
-    cell_h = roi_h // 3
-    cell_w = roi_w // 4
+    # Calibrate 10 mm/mV vertical scale from detected 5mm pink grid spacing
+    major_grid_px = _estimate_major_grid_px(rgb, grid_mask)
+    avg_cell_h = float(np.mean([y1 - y0 for y0, y1 in row_bounds]))
+    if major_grid_px is not None:
+        # 5 mm = 0.5 mV -> 10 mm/mV = 2 * major_grid_px
+        px_per_mv = 2.0 * major_grid_px
+        quality_report.metrics["grid_calibrated"] = True
+        quality_report.metrics["major_grid_px"] = round(major_grid_px, 1)
+    else:
+        px_per_mv = max(avg_cell_h / 3.5, 10.0)
+        quality_report.metrics["grid_calibrated"] = False
 
     extracted_leads: Dict[str, np.ndarray] = {}
     lead_coverages: Dict[str, float] = {}
     weak_leads: List[str] = []
 
     for r_idx in range(3):
+        y0, y1 = row_bounds[r_idx]
         for c_idx in range(4):
             lead_name = LAYOUT_3X4[r_idx][c_idx]
-            y0 = r_idx * cell_h + int(cell_h * 0.04)
-            y1 = (r_idx + 1) * cell_h - int(cell_h * 0.04)
-            x0 = c_idx * cell_w + int(cell_w * 0.03)
-            x1 = (c_idx + 1) * cell_w - int(cell_w * 0.02)
-            cell = roi_mask[y0:y1, x0:x1]
+            x0, x1 = col_bounds[c_idx]
+            cell_m = trace_mask[y0:y1, x0:x1]
+            cell_w = ink_weight[y0:y1, x0:x1]
 
-            # 2.5s at 100 Hz = 250 samples -> tile 4x to fill 10s (1000 samples)
-            seg_250, cov = _trace_cell_waveform(cell, target_len=250)
+            seg_250, cov = _trace_cell_waveform(cell_m, cell_w, px_per_mv=px_per_mv, target_len=250)
             lead_coverages[lead_name] = round(cov, 3)
 
             if cov < min_lead_coverage or float(np.std(seg_250)) < 1e-4:
                 weak_leads.append(lead_name)
 
-            # Smooth tile across 10s (4 repeats of the 2.5s beat segment)
-            extracted_leads[lead_name] = np.tile(seg_250, 4)[:1000]
+            extracted_leads[lead_name] = _smooth_tile_250_to_1000(seg_250)
 
     if len(weak_leads) > 2:
         quality_report.is_usable = False
@@ -391,20 +602,42 @@ def digitize_ecg_image(
             lead_coverages=lead_coverages,
         )
 
+    raw_tiled = np.stack([extracted_leads[l] for l in STANDARD_12_LEADS], axis=1).astype(np.float32)
+
+    # Apply the exact same 0.5-40 Hz zero-phase Butterworth bandpass filter used in model training
+    filtered_100hz = butterworth_bandpass_filter(raw_tiled, fs=100.0, lowcut=0.5, highcut=40.0, order=2)
+
+    # Real Signal-Quality / Extraction SNR check before feeding into the 1D-CNN
+    extraction_snr_db = _compute_extraction_snr_db(raw_tiled, fs=100.0)
+    quality_report.metrics["min_lead_coverage"] = round(min(lead_coverages.values()), 3)
+    quality_report.metrics["extraction_snr_db"] = round(extraction_snr_db, 2)
+
+    if extraction_snr_db < min_extraction_snr_db:
+        quality_report.is_usable = False
+        quality_report.grade = "REJECTED"
+        quality_report.quality_score = min(quality_report.quality_score, 0.35)
+        quality_report.rejection_reasons.append(
+            f"Extracted waveform trace is too noisy/jagged (SNR={extraction_snr_db:.1f} dB, min={min_extraction_snr_db:.1f} dB). "
+            "Please upload a sharper, higher-contrast ECG photo."
+        )
+        return ImageDigitizationResult(
+            image_quality=quality_report,
+            signal_100hz=None,
+            lead_coverages=lead_coverages,
+        )
+
     if weak_leads:
         quality_report.warnings.append(
             f"Low trace visibility in lead(s): {', '.join(weak_leads)}. Results may be less reliable."
         )
 
-    signal_100hz = np.stack([extracted_leads[l] for l in STANDARD_12_LEADS], axis=1).astype(np.float32)
-    quality_report.metrics["min_lead_coverage"] = round(min(lead_coverages.values()), 3)
     quality_report.warnings.append(
-        "Experimental 3x4 Photo Digitizer: 2.5s lead segments tiled to 10s. Use digital .hea/.dat or .csv for highest accuracy."
+        "Experimental 3x4 Photo Digitizer: 2.5s lead segments smoothly extended to 10s (10 mm/mV, 0.5-40 Hz). Digital .hea/.dat/.csv remains the gold standard."
     )
 
     return ImageDigitizationResult(
         image_quality=quality_report,
-        signal_100hz=signal_100hz,
+        signal_100hz=filtered_100hz,
         lead_coverages=lead_coverages,
     )
 
@@ -417,13 +650,13 @@ def render_hospital_ecg_printout(
 ) -> Image.Image:
     """
     Renders a realistic hospital-style pink-grid 3x4 12-lead ECG printout image
-    from a 100 Hz (1000, 12) recording (first 2.5s per lead, matching clinical paper).
-    Useful for testing & demonstrating the ECG Image Quality Gate + Digitizer.
+    from a 100 Hz (1000, 12) recording at exact 10 mm/mV calibration (100 px/mV
+    where 50 px = 5mm major grid = 0.5 mV).
     """
     img = Image.new("RGB", (width, height), color=(255, 250, 250))
     draw = ImageDraw.Draw(img)
 
-    # Draw fine pink ECG graph grid (minor & major lines)
+    # Draw fine pink ECG graph grid (10 px = 1mm minor, 50 px = 5mm major)
     for x in range(0, width, 10):
         color = (240, 175, 175) if x % 50 == 0 else (250, 222, 222)
         draw.line([(x, 0), (x, height)], fill=color, width=1)
@@ -438,6 +671,8 @@ def render_hospital_ecg_printout(
     cell_h = roi_h // 3
 
     font = ImageFont.load_default()
+    # Exact 10 mm/mV calibration: 1 major grid (50px = 5mm) = 0.5 mV -> 100 px/mV
+    px_per_mv = 100.0
 
     for r_idx in range(3):
         for c_idx in range(4):
@@ -447,16 +682,14 @@ def render_hospital_ecg_printout(
 
             x0 = pad_x + c_idx * cell_w
             y0 = pad_y + r_idx * cell_h
-            mid_y = y0 + cell_h * 0.55
+            mid_y = y0 + cell_h * 0.50
 
             # Label in top-left corner
             draw.text((x0 + 10, y0 + 8), lead_name, fill=(40, 40, 40), font=font)
 
-            # Plot waveform at ~10 mm/mV visual scale
-            px_per_mv = cell_h / 3.5
             pts = []
             for i, val in enumerate(seg):
-                px = x0 + 12 + (i / 249.0) * (cell_w - 20)
+                px = x0 + 8 + (i / 249.0) * (cell_w - 16)
                 py = np.clip(mid_y - float(val) * px_per_mv, y0 + 6, y0 + cell_h - 6)
                 pts.append((px, float(py)))
 

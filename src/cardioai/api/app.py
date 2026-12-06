@@ -128,6 +128,7 @@ def _format_diagnosis_response(
         lead_attr_json = {}
         territory_json = {}
         temporal_saliency = None
+        raw_prob = a.probability
         if a.explanation is not None:
             lead_attr_json = {
                 l: round(attr.relative_importance_pct, 2)
@@ -136,13 +137,17 @@ def _format_diagnosis_response(
             territory_json = {
                 k: round(v, 2) for k, v in a.explanation.territory_attributions.items()
             }
-            if a.explanation.metadata and "temporal_saliency" in a.explanation.metadata:
-                temporal_saliency = [round(float(v), 3) for v in a.explanation.metadata["temporal_saliency"]]
+            if a.explanation.metadata:
+                if "temporal_saliency" in a.explanation.metadata:
+                    temporal_saliency = [round(float(v), 3) for v in a.explanation.metadata["temporal_saliency"]]
+                if "raw_probability" in a.explanation.metadata:
+                    raw_prob = float(a.explanation.metadata["raw_probability"])
 
         assessments_json[dis] = {
             "disease": a.disease,
             "description": a.description,
             "probability": round(a.probability, 4),
+            "raw_probability": round(raw_prob, 4),
             "threshold": round(a.threshold, 4),
             "is_positive": a.is_positive,
             "risk_category": a.risk_category,
