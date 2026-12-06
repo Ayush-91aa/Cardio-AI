@@ -47,6 +47,11 @@ models/saved/*
 *.onnx
 *.h5
 
+# Generated diagnostic figures and reports
+reports/figures/*.png
+reports/figures/*.jpg
+reports/figures/*.pdf
+
 # Testing & Code Coverage
 .pytest_cache/
 .coverage
