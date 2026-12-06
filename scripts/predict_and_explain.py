@@ -120,7 +120,11 @@ def main():
         print(f"Record ID           : ECG #{record.ecg_id} (Patient #{record.patient_id})")
         print(f"Demographics        : Age {meta_info['age']}, Sex {meta_info['sex']}")
         print(f"Ground Truth Labels : [{gt_classes}]")
-        print(f"Signal Quality      : {'VALID' if report.signal_quality['is_valid'] else 'POOR QUALITY'}")
+        sqi = report.signal_quality
+        print(f"Backend Engine      : {report.backend_type}")
+        print(f"Signal Quality (SQI): {sqi.get('sqi_score', 0)*100:.0f}% [{sqi.get('grade', 'N/A')}]")
+        if sqi.get("warnings"):
+            print(f"SQI Warnings        : {'; '.join(sqi['warnings'])}")
         print(f"Router Status       : {report.status}")
         print(f"Primary Verdict     : {report.primary_summary}")
         print("-" * 72)

@@ -104,6 +104,8 @@ def plot_ecg_explanation_report(
     ]
 
     top_3_leads = set(explanation.top_contributing_leads)
+    temp_saliency = explanation.metadata.get("temporal_saliency") if explanation.metadata else None
+    temp_arr = np.asarray(temp_saliency, dtype=np.float32) if temp_saliency is not None else None
 
     for r_idx in range(3):
         for c_idx in range(4):
@@ -119,6 +121,20 @@ def plot_ecg_explanation_report(
             bg_color = "#fff3cd" if is_top else "#ffffff"
             line_color = "#b30000" if is_top else "#222222"
             ax.set_facecolor(bg_color)
+
+            # Optional temporal saliency shading (from 1D-CNN gradient attribution)
+            if temp_arr is not None and len(temp_arr) == len(time_sec):
+                high_mask = temp_arr >= 0.55
+                if np.any(high_mask):
+                    ax.fill_between(
+                        time_sec,
+                        float(np.min(lead_sig)),
+                        float(np.max(lead_sig)),
+                        where=high_mask,
+                        color="#ffb3b3",
+                        alpha=0.35,
+                        interpolate=True,
+                    )
 
             # ECG gridlines (simulating ECG graph paper)
             ax.grid(True, which="major", color="#f0b6b6", linestyle=":", linewidth=0.7, alpha=0.8)

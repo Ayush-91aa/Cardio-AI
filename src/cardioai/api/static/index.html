@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CardioAI — Explainable 12-Lead ECG Platform</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #1f2937;
+      --border: #2d3748;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .disclaimer {
+      background: #451a03;
+      border-bottom: 1px solid #92400e;
+      color: #fde68a;
+      padding: 8px 20px;
+      font-size: 12px;
+      text-align: center;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 24px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .brand { font-size: 20px; font-weight: 700; letter-spacing: 0.3px; }
+    .brand span { color: var(--accent); }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--accent);
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 330px 1fr;
+      gap: 18px;
+      padding: 18px 24px;
+      max-width: 1560px;
+      margin: 0 auto;
+    }
+    @media (max-width: 1024px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card h3 {
+      margin: 0 0 12px 0;
+      font-size: 14px;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--muted);
+    }
+    .upload-box {
+      border: 2px dashed #374151;
+      border-radius: 10px;
+      padding: 14px;
+      text-align: center;
+      background: #0f172a;
+      margin-bottom: 10px;
+    }
+    .upload-box input[type="file"] {
+      width: 100%;
+      color: var(--muted);
+      font-size: 12px;
+      margin-top: 6px;
+    }
+    .row { display: flex; gap: 8px; align-items: center; margin: 10px 0; }
+    label { font-size: 12px; color: var(--muted); }
+    input[type="number"] {
+      width: 90px;
+      padding: 6px 8px;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    button {
+      cursor: pointer;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-weight: 600;
+      font-size: 13px;
+      transition: opacity 0.15s;
+    }
+    button:hover { opacity: 0.9; }
+    .btn-primary {
+      width: 100%;
+      background: var(--accent);
+      color: #082f49;
+    }
+    .sample-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 410px;
+      overflow-y: auto;
+    }
+    .sample-btn {
+      text-align: left;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 9px 11px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+    }
+    .sample-btn:hover { border-color: var(--accent); }
+    .pill {
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .pill-MI { background: #7f1d1d; color: #fecaca; }
+    .pill-STTC { background: #78350f; color: #fde68a; }
+    .pill-CD { background: #1e3a8a; color: #bfdbfe; }
+    .pill-HYP { background: #581c87; color: #e9d5ff; }
+    .pill-NORM { background: #064e3b; color: #a7f3d0; }
+    .pill-NOISY { background: #374151; color: #d1d5db; }
+    .verdict-banner {
+      padding: 16px 20px;
+      border-radius: 12px;
+      margin-bottom: 16px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .verdict-pos { border-left: 6px solid var(--red); }
+    .verdict-norm { border-left: 6px solid var(--green); }
+    .verdict-warn { border-left: 6px solid var(--amber); }
+    .verdict-title { font-size: 18px; font-weight: 700; }
+    .verdict-sub { font-size: 13px; color: var(--muted); }
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 900px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } }
+    .expert-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .expert-card.active { border-color: var(--red); background: #1f1215; }
+    .expert-top { display: flex; justify-content: space-between; align-items: center; }
+    .expert-name { font-weight: 700; font-size: 16px; }
+    .prob-big { font-size: 24px; font-weight: 800; margin: 6px 0 4px; }
+    .bar-bg { height: 7px; background: #374151; border-radius: 99px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 99px; }
+    .sqi-row {
+      display: grid;
+      grid-template-columns: 1fr 2fr;
+      gap: 16px;
+    }
+    @media (max-width: 850px) { .sqi-row { grid-template-columns: 1fr; } }
+    .ecg-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    @media (max-width: 1100px) { .ecg-grid { grid-template-columns: repeat(2, 1fr); } }
+    .lead-box {
+      background: #ffffff;
+      border-radius: 8px;
+      padding: 6px;
+      border: 2px solid transparent;
+    }
+    .lead-box.highlight {
+      border-color: #ef4444;
+      background: #fffbeb;
+    }
+    .lead-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 700;
+      color: #111827;
+      margin-bottom: 3px;
+    }
+    canvas { width: 100%; height: 90px; display: block; }
+    .terr-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 8px;
+      font-size: 13px;
+    }
+    .terr-label { width: 145px; color: var(--muted); }
+    .terr-bar-wrap { flex: 1; height: 10px; background: #374151; border-radius: 99px; overflow: hidden; }
+    .terr-val { width: 48px; text-align: right; font-weight: 700; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .warn-box {
+      background: #422006;
+      border: 1px solid #a16207;
+      color: #fde047;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="disclaimer">
+    <strong>MEDICAL RESEARCH DISCLAIMER:</strong> CardioAI is an educational prototype trained on retrospective PTB-XL labels.
+    It is NOT an approved diagnostic device and must NEVER replace qualified clinical judgment.
+  </div>
+
+  <header>
+    <div class="brand">Cardio<span>AI</span> — Multi-Expert 12-Lead ECG Platform</div>
+    <div>
+      <span class="badge" id="backendBadge">Loading models...</span>
+      <span class="badge" id="deviceBadge">Checking device...</span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <!-- Left Sidebar -->
+    <aside>
+      <div class="card">
+        <h3>1. Upload Digital ECG</h3>
+        <div class="upload-box">
+          <div class="muted">Supports <b>.csv</b> (12-lead), <b>.npy</b>, or <b>.hea + .dat</b> pair</div>
+          <input type="file" id="ecgFiles" multiple accept=".csv,.npy,.hea,.dat" />
+        </div>
+        <div class="row">
+          <label for="fsInput">Sampling Rate (Hz):</label>
+          <input type="number" id="fsInput" value="100" min="50" max="1000" />
+        </div>
+        <div class="row">
+          <input type="checkbox" id="abstainCheck" checked />
+          <label for="abstainCheck">Abstain on Poor Signal Quality (SQI Gate)</label>
+        </div>
+        <button class="btn-primary" onclick="uploadECG()">Analyze Uploaded ECG</button>
+      </div>
+
+      <div class="card">
+        <h3>2. PTB-XL Held-Out Test Cases</h3>
+        <div class="muted" style="margin-bottom:8px;">Click any real patient (Folds 9–10, unseen during training):</div>
+        <div class="sample-list" id="sampleList">Loading samples...</div>
+      </div>
+    </aside>
+
+    <!-- Main Dashboard -->
+    <main>
+      <div id="verdictBanner" class="verdict-banner verdict-norm">
+        <div>
+          <div class="verdict-title" id="verdictTitle">Select a sample or upload a 12-lead digital ECG</div>
+          <div class="verdict-sub" id="verdictSub">Main Router evaluates Signal Quality (SQI) + MI, STTC, CD, and HYP specialists.</div>
+        </div>
+        <div class="badge" id="metaBadge">Ready</div>
+      </div>
+
+      <div class="grid-4" id="expertGrid"></div>
+
+      <div class="sqi-row">
+        <div class="card" id="sqiCard">
+          <h3>Signal Quality Index (SQI)</h3>
+          <div id="sqiBody" class="muted">Awaiting ECG input...</div>
+        </div>
+        <div class="card" id="terrCard">
+          <h3>Coronary Territory Attribution</h3>
+          <div id="terrBody" class="muted">Awaiting ECG input...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>12-Lead Filtered ECG &amp; AI Focus Regions <span class="muted">(Gold = Top Leads | Red Band = CNN Temporal Attention)</span></h3>
+        <div class="ecg-grid" id="ecgGrid"></div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    const LEAD_ORDER = ["I", "aVR", "V1", "V4", "II", "aVL", "V2", "V5", "III", "aVF", "V3", "V6"];
+
+    async function init() {
+      const h = await fetch("/api/health").then(r => r.json());
+      document.getElementById("backendBadge").textContent = h.backend_type;
+      document.getElementById("deviceBadge").textContent = h.cuda_available ? "GPU: CUDA Active" : "Device: CPU";
+
+      const s = await fetch("/api/samples").then(r => r.json());
+      const list = document.getElementById("sampleList");
+      list.innerHTML = "";
+      s.samples.forEach(item => {
+        const btn = document.createElement("button");
+        btn.className = "sample-btn";
+        btn.innerHTML = `
+          <span><b>ECG #${item.ecg_id}</b> <span class="muted">(${item.sex}, ${item.age ?? "?"}y)</span></span>
+          <span class="pill pill-${item.category}">${item.category}</span>
+        `;
+        btn.onclick = () => runSample(item.ecg_id);
+        list.appendChild(btn);
+      });
+
+      if (s.samples.length > 0) {
+        runSample(s.samples[0].ecg_id);
+      }
+    }
+
+    async function runSample(ecgId) {
+      const abstain = document.getElementById("abstainCheck").checked;
+      document.getElementById("verdictTitle").textContent = `Analyzing ECG #${ecgId}...`;
+      const res = await fetch(`/api/predict/sample/${ecgId}?abstain_on_poor_quality=${abstain}`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) { alert(data.detail || "Error analyzing sample"); return; }
+      renderResult(data);
+    }
+
+    async function uploadECG() {
+      const files = document.getElementById("ecgFiles").files;
+      if (!files.length) { alert("Please select a .csv, .npy, or .hea+.dat pair."); return; }
+      const form = new FormData();
+      for (const f of files) form.append("files", f);
+      form.append("sampling_rate", document.getElementById("fsInput").value || "100");
+      form.append("abstain_on_poor_quality", document.getElementById("abstainCheck").checked);
+
+      document.getElementById("verdictTitle").textContent = "Analyzing uploaded ECG...";
+      const res = await fetch("/api/predict/upload", { method: "POST", body: form });
+      const data = await res.json();
+      if (!res.ok) { alert(data.detail || "Upload failed"); return; }
+      renderResult(data);
+    }
+
+    function renderResult(data) {
+      const banner = document.getElementById("verdictBanner");
+      banner.className = "verdict-banner " + (
+        data.status === "ABSTAINED_POOR_QUALITY" || data.status === "UNCERTAIN_BORDERLINE"
+          ? "verdict-warn"
+          : (data.detected_conditions.includes("NORM") ? "verdict-norm" : "verdict-pos")
+      );
+
+      document.getElementById("verdictTitle").textContent = data.primary_summary;
+      const gt = data.metadata?.ground_truth ? `Ground Truth: [${data.metadata.ground_truth}]` : "Uploaded ECG";
+      document.getElementById("verdictSub").textContent =
+        `${data.ecg_id ? "ECG #" + data.ecg_id : (data.metadata?.source || "Upload")} | ${gt} | Model: ${data.backend_type}`;
+      document.getElementById("metaBadge").textContent = data.status;
+
+      // 4 Specialist Cards
+      const grid = document.getElementById("expertGrid");
+      grid.innerHTML = "";
+      ["MI", "STTC", "CD", "HYP"].forEach(dis => {
+        const a = data.assessments[dis];
+        if (!a) {
+          grid.innerHTML += `<div class="expert-card"><div class="expert-name">${dis}</div><div class="muted">Abstained / Not Run</div></div>`;
+          return;
+        }
+        const pct = (a.probability * 100).toFixed(1);
+        const thr = (a.threshold * 100).toFixed(1);
+        const color = a.is_positive ? "#ef4444" : "#10b981";
+        grid.innerHTML += `
+          <div class="expert-card ${a.is_positive ? "active" : ""}">
+            <div class="expert-top">
+              <span class="expert-name">${dis}</span>
+              <span class="pill" style="background:${a.is_positive ? "#7f1d1d" : "#064e3b"};color:${a.is_positive ? "#fecaca" : "#a7f3d0"}">
+                ${a.is_positive ? "POSITIVE" : "NEGATIVE"}
+              </span>
+            </div>
+            <div class="prob-big" style="color:${color}">${pct}%</div>
+            <div class="bar-bg"><div class="bar-fill" style="width:${pct}%;background:${color}"></div></div>
+            <div class="muted" style="margin-top:6px;">Thr: ${thr}% | Focus: ${a.dominant_territory}</div>
+          </div>
+        `;
+      });
+
+      // SQI Card
+      const sqi = data.signal_quality;
+      const sqiPct = Math.round(sqi.sqi_score * 100);
+      const sqiColor = sqi.grade === "EXCELLENT" ? "#10b981" : (sqi.grade === "ACCEPTABLE" ? "#f59e0b" : "#ef4444");
+      let sqiHtml = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong style="font-size:22px;color:${sqiColor}">${sqiPct}%</strong>
+          <span class="pill" style="background:#1f2937;color:${sqiColor};border:1px solid ${sqiColor}">${sqi.grade}</span>
+        </div>
+        <div class="bar-bg" style="margin-bottom:10px;"><div class="bar-fill" style="width:${sqiPct}%;background:${sqiColor}"></div></div>
+        <div class="muted">
+          Drift Ratio: <b>${sqi.metrics?.mean_drift_ratio ?? 0}</b> |
+          HF Noise: <b>${sqi.metrics?.mean_hf_noise_ratio ?? 0}</b> |
+          Burst Index: <b>${sqi.metrics?.mean_burst_score ?? 0}</b> |
+          Dead Leads: <b>${sqi.metrics?.dead_lead_count ?? 0}</b>
+        </div>
+      `;
+      const allWarn = [...(sqi.issues_detected || []), ...(sqi.warnings || [])];
+      if (allWarn.length > 0) {
+        sqiHtml += `<div class="warn-box">${allWarn.join("<br/>")}</div>`;
+      }
+      document.getElementById("sqiBody").innerHTML = sqiHtml;
+
+      // Territory Attribution Card
+      const pe = data.primary_explanation;
+      const terrBody = document.getElementById("terrBody");
+      if (!pe || !pe.territory_attributions) {
+        terrBody.innerHTML = `<div class="muted">Attribution unavailable (signal abstained).</div>`;
+      } else {
+        let th = `<div class="muted" style="margin-bottom:8px;">Explaining <b>${pe.disease}</b> — Top Leads: <b>${(pe.top_leads || []).join(", ")}</b></div>`;
+        Object.entries(pe.territory_attributions).forEach(([terr, val]) => {
+          th += `
+            <div class="terr-row">
+              <div class="terr-label">${terr}</div>
+              <div class="terr-bar-wrap"><div class="bar-fill" style="width:${val}%;background:#38bdf8"></div></div>
+              <div class="terr-val">${val.toFixed(1)}%</div>
+            </div>
+          `;
+        });
+        terrBody.innerHTML = th;
+      }
+
+      // 12-Lead ECG Grid
+      const ecgGrid = document.getElementById("ecgGrid");
+      ecgGrid.innerHTML = "";
+      const topLeads = new Set(pe?.top_leads || []);
+      const tempSal = pe?.temporal_saliency || null;
+
+      LEAD_ORDER.forEach(lead => {
+        const isTop = topLeads.has(lead);
+        const pctAttr = pe?.lead_attributions?.[lead] ?? 0;
+        const box = document.createElement("div");
+        box.className = "lead-box" + (isTop ? " highlight" : "");
+        box.innerHTML = `
+          <div class="lead-head">
+            <span>${isTop ? "★ " : ""}Lead ${lead}</span>
+            <span>${pctAttr ? pctAttr.toFixed(1) + "%" : ""}</span>
+          </div>
+          <canvas width="320" height="90"></canvas>
+        `;
+        ecgGrid.appendChild(box);
+        drawLead(box.querySelector("canvas"), data.waveforms[lead], isTop, tempSal);
+      });
+    }
+
+    function drawLead(canvas, samples, isTop, tempSal) {
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width, h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      // ECG paper grid
+      ctx.strokeStyle = "#fee2e2";
+      ctx.lineWidth = 1;
+      for (let x = 0; x < w; x += 16) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+      for (let y = 0; y < h; y += 15) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+
+      // Optional CNN temporal saliency overlay
+      if (tempSal && tempSal.length === samples.length) {
+        ctx.fillStyle = "rgba(239, 68, 68, 0.22)";
+        for (let i = 0; i < tempSal.length; i++) {
+          if (tempSal[i] >= 0.55) {
+            const x = (i / tempSal.length) * w;
+            ctx.fillRect(x, 0, Math.max(w / tempSal.length, 1.5), h);
+          }
+        }
+      }
+
+      const minV = Math.min(...samples), maxV = Math.max(...samples);
+      const span = (maxV - minV) || 1;
+      ctx.strokeStyle = isTop ? "#b91c1c" : "#111827";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let i = 0; i < samples.length; i++) {
+        const x = (i / (samples.length - 1)) * w;
+        const y = h - 8 - ((samples[i] - minV) / span) * (h - 16);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    init();
+  </script>
+</body>
+</html>

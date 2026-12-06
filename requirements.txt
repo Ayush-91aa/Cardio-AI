@@ -25,3 +25,9 @@ seaborn>=0.13.0
 # Utilities & Configuration
 tqdm>=4.66.0
 pyyaml>=6.0.1
+
+# Phase 2 & 3: Deep Learning (1D-ResNet) & Web API Dashboard
+torch>=2.1.0
+fastapi>=0.110.0
+uvicorn>=0.27.0
+python-multipart>=0.0.9

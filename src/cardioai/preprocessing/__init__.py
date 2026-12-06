@@ -18,6 +18,10 @@ from cardioai.preprocessing.features import (
     extract_ecg_features,
     extract_features_batch,
 )
+from cardioai.preprocessing.sqi import (
+    SQIReport,
+    assess_ecg_sqi,
+)
 
 __all__ = [
     "butterworth_bandpass_filter",
@@ -29,4 +33,6 @@ __all__ = [
     "extract_lead_features",
     "extract_ecg_features",
     "extract_features_batch",
+    "SQIReport",
+    "assess_ecg_sqi",
 ]

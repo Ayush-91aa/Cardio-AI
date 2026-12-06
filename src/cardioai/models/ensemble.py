@@ -2,17 +2,17 @@
 CardioAI - Main Multi-Expert Orchestrator Model (Router & Aggregator)
 ====================================================================
 Implements the modular multi-disease diagnostic architecture:
-  1. Single-pass Signal Integrity & Quality Gate (abstains on flatline/NaN/corrupt ECGs).
-  2. Shared preprocessing (0.5 - 40 Hz Butterworth filter + Z-score normalization).
+  1. Full Signal Quality Index (SQI) Gate (detects flatlines, NaNs, baseline drift,
+     high-frequency static/EMG noise, and burst artifacts; abstains on poor signals).
+  2. Shared preprocessing (0.5 - 40 Hz Butterworth filter).
   3. Parallel routing to four specialist disease models:
        - MI Model   (Myocardial Infarction)
        - STTC Model (ST/T Changes)
        - CD Model   (Conduction Disturbance)
        - HYP Model  (Hypertrophy)
-  4. Unified Clinical Aggregation:
-       - Reports all co-occurring conditions above threshold.
-       - Reports NORM (Normal ECG) if all pathologies are clearly low-risk.
-       - Flags UNCERTAIN_BORDERLINE when signals fall in ambiguous zones.
+     Automatically prefers PyTorch 1D-ResNet CNN checkpoints (*_cnn.pt) when available
+     and falls back to Baseline Logistic Regression (*_model.joblib) otherwise.
+  4. Unified Clinical Aggregation (detected conditions, NORM, or UNCERTAIN_BORDERLINE).
 """
 
 from dataclasses import dataclass, field
@@ -22,9 +22,9 @@ import numpy as np
 
 from cardioai.data.ptbxl_schema import SUPERCLASS_DESCRIPTIONS
 from cardioai.evaluation.explain import PredictionExplanation, explain_ecg_prediction
-from cardioai.models.baseline import CardioAIBaselineClassifier, EXPERT_DISEASES
-from cardioai.preprocessing.features import extract_ecg_features
-from cardioai.preprocessing.filters import assess_signal_integrity, preprocess_ecg
+from cardioai.models.baseline import EXPERT_DISEASES
+from cardioai.models.classifier import CardioAIBaselineClassifier
+from cardioai.preprocessing.sqi import assess_ecg_sqi
 
 
 @dataclass
@@ -50,34 +50,42 @@ class MainDiagnosisReport:
     primary_summary: str
     disease_assessments: Dict[str, DiseaseAssessment]
     signal_quality: Dict[str, Any]
+    backend_type: str = "Baseline Logistic Regression"
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 class CardioAIMainRouter:
     """
-    Main Orchestrator ('MAIN MODEL') that coordinates preprocessing,
-    signal quality gating, and all four specialist disease models.
+    Main Orchestrator ('MAIN MODEL') that coordinates Signal Quality Index (SQI)
+    gating, preprocessing, and all four specialist disease models.
     """
 
     def __init__(
         self,
-        experts: Dict[str, CardioAIBaselineClassifier],
+        experts: Dict[str, Any],
         normal_cutoff: float = 0.35,
         borderline_margin: float = 0.08,
+        backend_type: str = "Baseline Logistic Regression",
     ):
         if not experts:
             raise ValueError("CardioAIMainRouter requires at least one specialist model.")
         self.experts = experts
         self.normal_cutoff = float(normal_cutoff)
         self.borderline_margin = float(borderline_margin)
+        self.backend_type = backend_type
 
     @classmethod
     def from_directory(
         cls,
         models_dir: Optional[Path] = None,
         diseases: Optional[List[str]] = None,
+        prefer_cnn: bool = True,
     ) -> "CardioAIMainRouter":
-        """Loads saved specialist models (mi_model.joblib, sttc_model.joblib, etc.)."""
+        """
+        Loads saved specialist models from models_dir.
+        Prefers PyTorch 1D-ResNet checkpoints ({disease}_cnn.pt) if available and prefer_cnn=True,
+        otherwise loads baseline joblib models ({disease}_model.joblib).
+        """
         if models_dir is None:
             repo_root = Path(__file__).resolve().parent.parent.parent.parent
             models_dir = repo_root / "models" / "saved"
@@ -85,25 +93,44 @@ class CardioAIMainRouter:
         if diseases is None:
             diseases = list(EXPERT_DISEASES)
 
-        experts: Dict[str, CardioAIBaselineClassifier] = {}
+        models_dir = Path(models_dir)
+        experts: Dict[str, Any] = {}
         missing = []
+        used_cnn = False
+        used_baseline = False
+
         for disease in diseases:
-            model_path = Path(models_dir) / f"{disease.lower()}_model.joblib"
-            if model_path.is_file():
-                experts[disease] = CardioAIBaselineClassifier.load(model_path)
+            cnn_path = models_dir / f"{disease.lower()}_cnn.pt"
+            joblib_path = models_dir / f"{disease.lower()}_model.joblib"
+
+            if prefer_cnn and cnn_path.is_file():
+                from cardioai.models.cnn_1d import CardioAICNNExpert
+                experts[disease] = CardioAICNNExpert.load(cnn_path)
+                used_cnn = True
+            elif joblib_path.is_file():
+                experts[disease] = CardioAIBaselineClassifier.load(joblib_path)
+                used_baseline = True
             else:
-                missing.append(str(model_path))
+                missing.append(str(cnn_path if prefer_cnn else joblib_path))
 
         if not experts:
             raise FileNotFoundError(
-                "No disease expert models found. Train them first with: "
-                "python src/cardioai/models/baseline.py --all-experts\n"
-                f"Expected paths: {missing}"
+                "No disease expert models found. Train them first with:\n"
+                "  python src/cardioai/models/cnn_1d.py --all-experts\n"
+                "or:\n"
+                "  python src/cardioai/models/baseline.py --all-experts"
             )
         if missing:
             print(f"[!] Warning: Some expert models were not found and skipped: {missing}")
 
-        return cls(experts=experts)
+        if used_cnn and not used_baseline:
+            backend = "PyTorch 1D-ResNet CNN"
+        elif used_cnn and used_baseline:
+            backend = "Hybrid (1D-ResNet CNN + Baseline)"
+        else:
+            backend = "Baseline Logistic Regression"
+
+        return cls(experts=experts, backend_type=backend)
 
     def diagnose(
         self,
@@ -119,37 +146,51 @@ class CardioAIMainRouter:
         if metadata is None:
             metadata = {}
 
-        # 1. Shared Signal Integrity & Preprocessing Gate
-        integrity_report = assess_signal_integrity(raw_signal)
-        if abstain_on_poor_quality and not integrity_report["is_valid"]:
+        # 1. Full Signal Quality Index (SQI) Gate
+        sqi_report = assess_ecg_sqi(raw_signal, fs=fs)
+        sqi_dict = sqi_report.to_dict()
+
+        if abstain_on_poor_quality and not sqi_report.is_usable:
+            reason = "; ".join(sqi_report.issues_detected or sqi_report.warnings) or f"Low SQI ({sqi_report.sqi_score:.2f})"
             return MainDiagnosisReport(
                 ecg_id=ecg_id,
                 status="ABSTAINED_POOR_QUALITY",
                 detected_conditions=[],
                 primary_summary=(
-                    "Prediction Abstained: Poor ECG signal quality detected ("
-                    + "; ".join(integrity_report["issues_detected"])
-                    + "). Please inspect leads and re-record."
+                    f"Prediction Abstained (SQI={sqi_report.sqi_score:.2f}): {reason}. "
+                    "Please inspect lead contact and re-record."
                 ),
                 disease_assessments={},
-                signal_quality=integrity_report,
+                signal_quality=sqi_dict,
+                backend_type=self.backend_type,
                 metadata=metadata,
             )
 
-        # Use shared filtering without Z-score scaling if any expert expects physical mV amplitudes
-        first_expert = next(iter(self.experts.values()))
-        use_norm = bool(getattr(first_expert, "normalize_signals", False))
-        clean_signal, _ = preprocess_ecg(raw_signal, fs=fs, normalize=use_norm)
-        feat_vector = extract_ecg_features(clean_signal, fs=fs).reshape(1, -1)
-
-        # 2. Route ECG features to every specialist model
+        # 2. Route ECG to every specialist model
         assessments: Dict[str, DiseaseAssessment] = {}
         detected: List[str] = []
         borderline_hits: List[str] = []
 
         for disease, expert_model in self.experts.items():
             thr = float(getattr(expert_model, "optimal_threshold", 0.5))
-            prob = float(expert_model.predict_proba(feat_vector)[0, 1])
+
+            if hasattr(expert_model, "explain"):
+                explanation = expert_model.explain(
+                    raw_signal=raw_signal,
+                    ecg_id=ecg_id,
+                    fs=fs,
+                    metadata=metadata,
+                )
+            else:
+                explanation = explain_ecg_prediction(
+                    model=expert_model,
+                    raw_signal=raw_signal,
+                    ecg_id=ecg_id,
+                    fs=fs,
+                    metadata=metadata,
+                )
+
+            prob = float(explanation.mi_probability)
             is_pos = prob >= thr
 
             if prob >= max(thr + 0.12, 0.65):
@@ -164,14 +205,6 @@ class CardioAIMainRouter:
             elif prob >= (thr - self.borderline_margin):
                 borderline_hits.append(disease)
 
-            explanation = explain_ecg_prediction(
-                model=expert_model,
-                raw_signal=raw_signal,
-                ecg_id=ecg_id,
-                fs=fs,
-                metadata=metadata,
-            )
-
             assessments[disease] = DiseaseAssessment(
                 disease=disease,
                 description=SUPERCLASS_DESCRIPTIONS.get(disease, disease),
@@ -184,7 +217,6 @@ class CardioAIMainRouter:
                 explanation=explanation,
             )
 
-        # Sort detected conditions by highest probability first
         detected.sort(key=lambda d: assessments[d].probability, reverse=True)
 
         # 3. Aggregate Unified Clinical Verdict
@@ -214,6 +246,7 @@ class CardioAIMainRouter:
             detected_conditions=detected,
             primary_summary=primary_summary,
             disease_assessments=assessments,
-            signal_quality=integrity_report,
+            signal_quality=sqi_dict,
+            backend_type=self.backend_type,
             metadata=metadata,
         )
