@@ -22,6 +22,13 @@ from cardioai.preprocessing.sqi import (
     SQIReport,
     assess_ecg_sqi,
 )
+from cardioai.preprocessing.image_digitizer import (
+    ImageDigitizationResult,
+    ImageQualityReport,
+    assess_ecg_image_quality,
+    digitize_ecg_image,
+    render_hospital_ecg_printout,
+)
 
 __all__ = [
     "butterworth_bandpass_filter",
@@ -35,4 +42,9 @@ __all__ = [
     "extract_features_batch",
     "SQIReport",
     "assess_ecg_sqi",
+    "ImageDigitizationResult",
+    "ImageQualityReport",
+    "assess_ecg_image_quality",
+    "digitize_ecg_image",
+    "render_hospital_ecg_printout",
 ]

@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 import wfdb
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from scipy import signal as scipy_signal
 
 _SRC_DIR = Path(__file__).resolve().parent.parent.parent
@@ -33,6 +33,10 @@ from cardioai.data.ptbxl_schema import (
 )
 from cardioai.models.ensemble import CardioAIMainRouter, MainDiagnosisReport
 from cardioai.preprocessing.filters import preprocess_ecg
+from cardioai.preprocessing.image_digitizer import (
+    digitize_ecg_image,
+    render_hospital_ecg_printout,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 DATA_DIR = REPO_ROOT / "data" / "raw" / "ptbxl"
@@ -312,6 +316,28 @@ def predict_sample_record(ecg_id: int, abstain_on_poor_quality: bool = True):
     return JSONResponse(content=_format_diagnosis_response(record.signal, report, fs=float(record.fs)))
 
 
+@app.get("/api/sample-printout/{ecg_id}")
+def get_sample_printout(ecg_id: int):
+    """Generates a downloadable hospital-style 3x4 pink-grid ECG printout PNG for testing photo upload."""
+    db_df, code_to_super = get_metadata()
+    if db_df is None or ecg_id not in db_df.index:
+        raise HTTPException(status_code=404, detail=f"ECG #{ecg_id} not found.")
+    try:
+        record = load_ptbxl_record(ecg_id, db_df, base_dir=DATA_DIR, code_to_super=code_to_super)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    filtered_sig, _ = preprocess_ecg(record.signal, fs=float(record.fs), normalize=False)
+    img = render_hospital_ecg_printout(filtered_sig)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return Response(
+        content=buf.getvalue(),
+        media_type="image/png",
+        headers={"Content-Disposition": f'attachment; filename="ecg_{ecg_id}_printout.png"'},
+    )
+
+
 @app.post("/api/predict/upload")
 async def predict_uploaded_ecg(
     files: List[UploadFile] = File(...),
@@ -319,19 +345,49 @@ async def predict_uploaded_ecg(
     abstain_on_poor_quality: bool = Form(True),
 ):
     """
-    Accepts uploaded digital 12-lead ECGs:
+    Accepts uploaded 12-lead ECGs:
       - .csv (12 columns, optional header)
       - .npy (2D numpy array)
       - .hea + .dat WFDB file pair
+      - .png / .jpg / .jpeg / .bmp / .webp ECG printout photo (Experimental 3x4 Digitizer + Image Quality Gate)
     """
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
     file_map = {Path(f.filename or "").name: f for f in files}
     exts = {Path(name).suffix.lower() for name in file_map}
+    image_exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+    image_quality_dict: Optional[Dict[str, Any]] = None
 
     try:
-        if ".hea" in exts and ".dat" in exts:
+        if len(files) == 1 and bool(exts & image_exts):
+            content = await files[0].read()
+            source_name = files[0].filename or "uploaded_ecg_photo.png"
+            dig_res = digitize_ecg_image(content)
+            image_quality_dict = dig_res.image_quality.to_dict()
+
+            if not dig_res.image_quality.is_usable or dig_res.signal_100hz is None:
+                return JSONResponse(
+                    content={
+                        "ecg_id": None,
+                        "status": "REJECTED_POOR_IMAGE",
+                        "backend_type": get_router().backend_type,
+                        "detected_conditions": [],
+                        "primary_summary": "Photo Rejected — Please retake a clearer ECG photo",
+                        "image_quality": image_quality_dict,
+                        "signal_quality": None,
+                        "metadata": {"source": source_name, "ground_truth": "Uploaded ECG Photo"},
+                        "assessments": {},
+                        "primary_explanation": None,
+                        "sampling_rate": 100.0,
+                        "n_samples": 0,
+                        "leads": list(STANDARD_12_LEADS),
+                        "waveforms": {},
+                    }
+                )
+            std_sig = dig_res.signal_100hz
+
+        elif ".hea" in exts and ".dat" in exts:
             with tempfile.TemporaryDirectory() as tmpdir:
                 tmp_path = Path(tmpdir)
                 hea_name = next(n for n in file_map if n.lower().endswith(".hea"))
@@ -376,8 +432,8 @@ async def predict_uploaded_ecg(
 
         else:
             raise ValueError(
-                "Unsupported upload format. Upload either a .csv file, a .npy file, "
-                "or both matching .hea and .dat WFDB files together."
+                "Unsupported upload format. Upload a .png/.jpg ECG photo, a .csv file, "
+                "a .npy file, or matching .hea + .dat WFDB files."
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -385,7 +441,10 @@ async def predict_uploaded_ecg(
         raise HTTPException(status_code=500, detail=f"Failed processing ECG upload: {exc}")
 
     router = get_router()
-    meta_info = {"source": source_name, "ground_truth": "Uploaded Digital ECG"}
+    meta_info = {
+        "source": source_name,
+        "ground_truth": "Digitized ECG Photo (3x4)" if image_quality_dict else "Uploaded Digital ECG",
+    }
     report = router.diagnose(
         raw_signal=std_sig,
         ecg_id=None,
@@ -393,4 +452,7 @@ async def predict_uploaded_ecg(
         metadata=meta_info,
         abstain_on_poor_quality=abstain_on_poor_quality,
     )
-    return JSONResponse(content=_format_diagnosis_response(std_sig, report, fs=100.0))
+    payload = _format_diagnosis_response(std_sig, report, fs=100.0)
+    if image_quality_dict is not None:
+        payload["image_quality"] = image_quality_dict
+    return JSONResponse(content=payload)

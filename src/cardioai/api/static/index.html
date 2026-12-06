@@ -257,10 +257,10 @@
     <!-- Left Sidebar -->
     <aside>
       <div class="card">
-        <h3>1. Upload Digital ECG</h3>
+        <h3>1. Upload ECG (Signal or Photo)</h3>
         <div class="upload-box">
-          <div class="muted">Supports <b>.csv</b> (12-lead), <b>.npy</b>, or <b>.hea + .dat</b> pair</div>
-          <input type="file" id="ecgFiles" multiple accept=".csv,.npy,.hea,.dat" />
+          <div class="muted">Supports <b>.png/.jpg</b> (3x4 ECG photo), <b>.csv</b>, <b>.npy</b>, or <b>.hea + .dat</b></div>
+          <input type="file" id="ecgFiles" multiple accept=".csv,.npy,.hea,.dat,.png,.jpg,.jpeg,.bmp,.webp" />
         </div>
         <div class="row">
           <label for="fsInput">Sampling Rate (Hz):</label>
@@ -271,6 +271,11 @@
           <label for="abstainCheck">Abstain on Poor Signal Quality (SQI Gate)</label>
         </div>
         <button class="btn-primary" onclick="uploadECG()">Analyze Uploaded ECG</button>
+        <div id="downloadPrintoutWrap" style="margin-top:8px;text-align:center;">
+          <a id="downloadPrintoutLink" href="/api/sample-printout/15578" class="muted" style="color:#38bdf8;text-decoration:none;">
+            Download Sample 3x4 ECG Photo (.png)
+          </a>
+        </div>
       </div>
 
       <div class="card">
@@ -288,6 +293,11 @@
           <div class="verdict-sub" id="verdictSub">Main Router evaluates Signal Quality (SQI) + MI, STTC, CD, and HYP specialists.</div>
         </div>
         <div class="badge" id="metaBadge">Ready</div>
+      </div>
+
+      <div class="card" id="imageQualityCard" style="display:none;border-left:5px solid #38bdf8;">
+        <h3>Photo Quality Gate (Image Capture Assessment)</h3>
+        <div id="imageQualityBody"></div>
       </div>
 
       <div class="grid-4" id="expertGrid"></div>
@@ -364,9 +374,11 @@
     function renderResult(data) {
       const banner = document.getElementById("verdictBanner");
       banner.className = "verdict-banner " + (
-        data.status === "ABSTAINED_POOR_QUALITY" || data.status === "UNCERTAIN_BORDERLINE"
-          ? "verdict-warn"
-          : (data.detected_conditions.includes("NORM") ? "verdict-norm" : "verdict-pos")
+        data.status === "REJECTED_POOR_IMAGE"
+          ? "verdict-pos"
+          : (data.status === "ABSTAINED_POOR_QUALITY" || data.status === "UNCERTAIN_BORDERLINE"
+              ? "verdict-warn"
+              : (data.detected_conditions.includes("NORM") ? "verdict-norm" : "verdict-pos"))
       );
 
       document.getElementById("verdictTitle").textContent = data.primary_summary;
@@ -375,13 +387,54 @@
         `${data.ecg_id ? "ECG #" + data.ecg_id : (data.metadata?.source || "Upload")} | ${gt} | Model: ${data.backend_type}`;
       document.getElementById("metaBadge").textContent = data.status;
 
+      if (data.ecg_id) {
+        const dl = document.getElementById("downloadPrintoutLink");
+        dl.href = `/api/sample-printout/${data.ecg_id}`;
+        dl.textContent = `Download ECG #${data.ecg_id} as 3x4 Photo (.png)`;
+      }
+
+      // Photo Quality Gate Card
+      const iqCard = document.getElementById("imageQualityCard");
+      const iqBody = document.getElementById("imageQualityBody");
+      if (data.image_quality) {
+        const iq = data.image_quality;
+        iqCard.style.display = "block";
+        const iqColor = iq.grade === "EXCELLENT" ? "#10b981" : (iq.grade === "ACCEPTABLE" ? "#f59e0b" : "#ef4444");
+        iqCard.style.borderLeftColor = iqColor;
+        const iqPct = Math.round(iq.quality_score * 100);
+        let html = `
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <span>Capture Score: <strong style="color:${iqColor};font-size:18px;">${iqPct}%</strong>
+              <span class="muted" style="margin-left:10px;">
+                ${iq.metrics?.width || 0}x${iq.metrics?.height || 0}px |
+                Sharpness: <b>${iq.metrics?.blur_variance ?? 0}</b> |
+                Brightness: <b>${iq.metrics?.mean_brightness ?? 0}</b> |
+                Tilt: <b>${iq.metrics?.skew_degrees ?? 0}°</b>
+              </span>
+            </span>
+            <span class="pill" style="background:#1f2937;color:${iqColor};border:1px solid ${iqColor}">${iq.grade}</span>
+          </div>
+        `;
+        if (iq.rejection_reasons && iq.rejection_reasons.length > 0) {
+          html += `<div class="warn-box" style="background:#450a0a;border-color:#ef4444;color:#fecaca;">
+            <b>Why Photo Was Rejected (Please Retake):</b><br/>• ${iq.rejection_reasons.join("<br/>• ")}
+          </div>`;
+        }
+        if (iq.warnings && iq.warnings.length > 0) {
+          html += `<div class="warn-box">• ${iq.warnings.join("<br/>• ")}</div>`;
+        }
+        iqBody.innerHTML = html;
+      } else {
+        iqCard.style.display = "none";
+      }
+
       // 4 Specialist Cards
       const grid = document.getElementById("expertGrid");
       grid.innerHTML = "";
       ["MI", "STTC", "CD", "HYP"].forEach(dis => {
         const a = data.assessments[dis];
         if (!a) {
-          grid.innerHTML += `<div class="expert-card"><div class="expert-name">${dis}</div><div class="muted">Abstained / Not Run</div></div>`;
+          grid.innerHTML += `<div class="expert-card"><div class="expert-name">${dis}</div><div class="muted">Abstained / Rejected</div></div>`;
           return;
         }
         const pct = (a.probability * 100).toFixed(1);
@@ -404,32 +457,36 @@
 
       // SQI Card
       const sqi = data.signal_quality;
-      const sqiPct = Math.round(sqi.sqi_score * 100);
-      const sqiColor = sqi.grade === "EXCELLENT" ? "#10b981" : (sqi.grade === "ACCEPTABLE" ? "#f59e0b" : "#ef4444");
-      let sqiHtml = `
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-          <strong style="font-size:22px;color:${sqiColor}">${sqiPct}%</strong>
-          <span class="pill" style="background:#1f2937;color:${sqiColor};border:1px solid ${sqiColor}">${sqi.grade}</span>
-        </div>
-        <div class="bar-bg" style="margin-bottom:10px;"><div class="bar-fill" style="width:${sqiPct}%;background:${sqiColor}"></div></div>
-        <div class="muted">
-          Drift Ratio: <b>${sqi.metrics?.mean_drift_ratio ?? 0}</b> |
-          HF Noise: <b>${sqi.metrics?.mean_hf_noise_ratio ?? 0}</b> |
-          Burst Index: <b>${sqi.metrics?.mean_burst_score ?? 0}</b> |
-          Dead Leads: <b>${sqi.metrics?.dead_lead_count ?? 0}</b>
-        </div>
-      `;
-      const allWarn = [...(sqi.issues_detected || []), ...(sqi.warnings || [])];
-      if (allWarn.length > 0) {
-        sqiHtml += `<div class="warn-box">${allWarn.join("<br/>")}</div>`;
+      if (!sqi) {
+        document.getElementById("sqiBody").innerHTML = `<div class="muted">Signal extraction skipped (photo rejected by Image Quality Gate).</div>`;
+      } else {
+        const sqiPct = Math.round(sqi.sqi_score * 100);
+        const sqiColor = sqi.grade === "EXCELLENT" ? "#10b981" : (sqi.grade === "ACCEPTABLE" ? "#f59e0b" : "#ef4444");
+        let sqiHtml = `
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <strong style="font-size:22px;color:${sqiColor}">${sqiPct}%</strong>
+            <span class="pill" style="background:#1f2937;color:${sqiColor};border:1px solid ${sqiColor}">${sqi.grade}</span>
+          </div>
+          <div class="bar-bg" style="margin-bottom:10px;"><div class="bar-fill" style="width:${sqiPct}%;background:${sqiColor}"></div></div>
+          <div class="muted">
+            Drift Ratio: <b>${sqi.metrics?.mean_drift_ratio ?? 0}</b> |
+            HF Noise: <b>${sqi.metrics?.mean_hf_noise_ratio ?? 0}</b> |
+            Burst Index: <b>${sqi.metrics?.mean_burst_score ?? 0}</b> |
+            Dead Leads: <b>${sqi.metrics?.dead_lead_count ?? 0}</b>
+          </div>
+        `;
+        const allWarn = [...(sqi.issues_detected || []), ...(sqi.warnings || [])];
+        if (allWarn.length > 0) {
+          sqiHtml += `<div class="warn-box">${allWarn.join("<br/>")}</div>`;
+        }
+        document.getElementById("sqiBody").innerHTML = sqiHtml;
       }
-      document.getElementById("sqiBody").innerHTML = sqiHtml;
 
       // Territory Attribution Card
       const pe = data.primary_explanation;
       const terrBody = document.getElementById("terrBody");
       if (!pe || !pe.territory_attributions) {
-        terrBody.innerHTML = `<div class="muted">Attribution unavailable (signal abstained).</div>`;
+        terrBody.innerHTML = `<div class="muted">Attribution unavailable (input rejected or abstained).</div>`;
       } else {
         let th = `<div class="muted" style="margin-bottom:8px;">Explaining <b>${pe.disease}</b> — Top Leads: <b>${(pe.top_leads || []).join(", ")}</b></div>`;
         Object.entries(pe.territory_attributions).forEach(([terr, val]) => {
@@ -447,6 +504,10 @@
       // 12-Lead ECG Grid
       const ecgGrid = document.getElementById("ecgGrid");
       ecgGrid.innerHTML = "";
+      if (!data.waveforms || Object.keys(data.waveforms).length === 0) {
+        ecgGrid.innerHTML = `<div class="muted">No 12-lead waveform available for this input.</div>`;
+        return;
+      }
       const topLeads = new Set(pe?.top_leads || []);
       const tempSal = pe?.temporal_saliency || null;
 
