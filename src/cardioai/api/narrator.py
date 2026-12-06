@@ -72,7 +72,6 @@ def build_plain_narrative(payload: Dict[str, Any], language: str = "en") -> Dict
 
     bullets: List[str] = []
 
-    # Case 1: Photo rejected before running AI
     if status == "REJECTED_POOR_IMAGE" and iq:
         reasons = iq.get("rejection_reasons") or ["Image clarity was too low."]
         if lang == "hinglish":
@@ -103,7 +102,6 @@ def build_plain_narrative(payload: Dict[str, Any], language: str = "en") -> Dict
             ),
         }
 
-    # Case 2: Signal quality too poor -> Abstained
     if status == "ABSTAINED_POOR_QUALITY":
         issues = (sqi or {}).get("issues_detected") or (sqi or {}).get("warnings") or ["Weak or noisy ECG signal."]
         sqi_pct = round(((sqi or {}).get("sqi_score") or 0) * 100)
@@ -129,7 +127,6 @@ def build_plain_narrative(payload: Dict[str, Any], language: str = "en") -> Dict
             ),
         }
 
-    # Case 3: Valid diagnosis ready (Normal, Detected, or Uncertain/Borderline)
     sqi_pct = round(((sqi or {}).get("sqi_score") or 0) * 100)
     dom_terr = pe.get("dominant_territory", "")
     dom_terr_plain = TERRITORY_PLAIN.get(dom_terr, {}).get(lang, dom_terr)
@@ -154,7 +151,7 @@ def build_plain_narrative(payload: Dict[str, Any], language: str = "en") -> Dict
         if lang == "hinglish":
             headline = "Kuch halka ya borderline pattern dikha hai — Doctor se confirm karwana zaroori hai."
             summary = (
-                f"Signal quality {sqi_pct}% hai. AI ko kuch signals border ke paas dikhe hain jo poori tarah clear nahi hain, "
+                f"Signal quality {sqi_pct}% hai. AI ko kuch signals decision border ke paas dikhe hain jo poori tarah clear nahi hain, "
                 "isliye bina doctor ke is par final decision lena sahi nahi hoga."
             )
             next_step = "Is ECG ko aur neeche diye gaye highlighted leads ko apne doctor ke saath share karein."
@@ -188,7 +185,6 @@ def build_plain_narrative(payload: Dict[str, Any], language: str = "en") -> Dict
                 summary += f" The strongest changes appeared in the {dom_terr_plain} (especially Leads {top_leads})."
             next_step = "Please consult a qualified doctor or cardiologist promptly for proper clinical confirmation."
 
-    # Plain-language bullet breakdown for each of the 4 specialists
     for dis in ["MI", "STTC", "CD", "HYP"]:
         a = assessments.get(dis)
         if not a:
@@ -200,10 +196,14 @@ def build_plain_narrative(payload: Dict[str, Any], language: str = "en") -> Dict
         if a["is_positive"]:
             status_txt = f"Detected ({pct}%)" if lang == "en" else f"Pattern Mila ({pct}%)"
         elif a["risk_category"] == "Moderate / Borderline":
-            status_txt = f"Borderline ({pct}%)" if lang == "en" else f"Halka Sanket ({pct}%)"
+            status_txt = f"Borderline ({pct}%)" if lang == "en" else f"Halka Sanket / Borderline ({pct}%)"
         else:
             status_txt = f"Clear / Low ({pct}%)" if lang == "en" else f"Normal / Kam ({pct}%)"
-        bullets.append(f"{title}: {status_txt} — checks for {desc}." if lang == "en" else f"{title}: {status_txt} — yeh {desc} check karta hai.")
+        bullets.append(
+            f"{title}: {status_txt} — checks for {desc}."
+            if lang == "en"
+            else f"{title}: {status_txt} — yeh {desc} check karta hai."
+        )
 
     if iq and iq.get("warnings"):
         bullets.extend(iq["warnings"])
@@ -224,6 +224,95 @@ def build_plain_narrative(payload: Dict[str, Any], language: str = "en") -> Dict
     }
 
 
+def _build_detailed_walkthrough(payload: Dict[str, Any], lang: str) -> str:
+    """Produces a detailed, easy-to-read step-by-step explanation of the active ECG."""
+    ecg_id = payload.get("ecg_id")
+    meta = payload.get("metadata") or {}
+    sqi = payload.get("signal_quality") or {}
+    assessments = payload.get("assessments") or {}
+    pe = payload.get("primary_explanation") or {}
+    status = payload.get("status", "")
+
+    sqi_pct = round((sqi.get("sqi_score") or 0) * 100)
+    dom = pe.get("dominant_territory", "Unknown")
+    dom_plain = TERRITORY_PLAIN.get(dom, {}).get(lang, dom)
+    leads = ", ".join(pe.get("top_leads") or [])
+    record_label = f"ECG #{ecg_id}" if ecg_id else (meta.get("source") or "Uploaded ECG")
+
+    age = meta.get("age")
+    sex = meta.get("sex")
+    demo_str = ""
+    if age or sex:
+        demo_str = f" ({sex or ''}, {int(age)} yrs)" if age else f" ({sex})"
+
+    lines: List[str] = []
+    if lang == "hinglish":
+        lines.append(f"**{record_label}{demo_str} ka Poora Asaan Explanation:**")
+        lines.append("")
+        lines.append(f"1. **Signal Quality ({sqi_pct}% - {sqi.get('grade', 'OK')}):** Aapka ECG graph saaf hai, isliye AI models ise sahi se padh paaye.")
+        lines.append("")
+        lines.append("2. **4 AI Specialists ki Report:**")
+        for dis in ["MI", "STTC", "CD", "HYP"]:
+            a = assessments.get(dis)
+            if not a:
+                continue
+            pct = a["probability"] * 100
+            thr = a["threshold"] * 100
+            name = DISEASE_PLAIN_NAMES[dis]["hinglish"]
+            if a["is_positive"]:
+                verdict = f"**Pattern Mila** ({pct:.1f}%, jo {thr:.0f}% limit se upar hai)"
+            elif a["risk_category"] == "Moderate / Borderline":
+                verdict = f"**Borderline / Doubtful** ({pct:.1f}%, jo {thr:.0f}% limit ke bilkul kareeb hai — isliye AI ne sure 'Haan' ya 'Naa' nahi bola)"
+            else:
+                verdict = f"**Normal / Clear** ({pct:.1f}%, koi sanket nahi)"
+            lines.append(f"   • **{name}:** {verdict}")
+
+        if dom_plain and leads:
+            lines.append("")
+            lines.append(
+                f"3. **Dil ke Kis Hisse par Focus Raha:** AI ne sabse zyada **{dom_plain}** ko dekha "
+                f"(khaas kar **Leads {leads}**). Graph me jin boxes par **Gold border (★)** hai wahi sabse zaroori leads hain, "
+                "aur **Red vertical pattiyan** dikhati hain ki kis dhadkan par AI ka dhyan gaya."
+            )
+        if status == "UNCERTAIN_BORDERLINE":
+            lines.append("")
+            lines.append("4. **Borderline kyun bol raha hai?** Kyunki score na toh bilkul 0% hai aur na hi confirm cutoff ke upar — aise case me doctor khud ECG waveforms aur patient ki symptoms dekh kar final decision lete hain.")
+        lines.append("")
+        lines.append("**Aage kya karein:** Apne asli ECG ke saath physician ya cardiologist se consult karein.")
+    else:
+        lines.append(f"**Detailed Breakdown of {record_label}{demo_str}:**")
+        lines.append("")
+        lines.append(f"1. **Signal Quality ({sqi_pct}% - {sqi.get('grade', 'OK')}):** The ECG waveform is clear enough for reliable AI analysis.")
+        lines.append("")
+        lines.append("2. **What the 4 Specialists Found:**")
+        for dis in ["MI", "STTC", "CD", "HYP"]:
+            a = assessments.get(dis)
+            if not a:
+                continue
+            pct = a["probability"] * 100
+            thr = a["threshold"] * 100
+            name = DISEASE_PLAIN_NAMES[dis]["en"]
+            if a["is_positive"]:
+                verdict = f"**Detected** ({pct:.1f}%, above the {thr:.0f}% threshold)"
+            elif a["risk_category"] == "Moderate / Borderline":
+                verdict = f"**Borderline** ({pct:.1f}%, close to the {thr:.0f}% cutoff — not strong enough to confirm or rule out)"
+            else:
+                verdict = f"**Clear** ({pct:.1f}%, low risk)"
+            lines.append(f"   • **{name}:** {verdict}")
+
+        if dom_plain and leads:
+            lines.append("")
+            lines.append(
+                f"3. **Where the AI Focused:** Most attention went to the **{dom_plain}** "
+                f"(top leads: **{leads}**). Gold-bordered boxes (★) are the most influential leads, "
+                "and red vertical bands mark the exact heartbeats the 1D-CNN model highlighted."
+            )
+        lines.append("")
+        lines.append("**Next step:** Share this ECG with a qualified doctor for clinical confirmation.")
+
+    return "\n".join(lines)
+
+
 def answer_followup_question(
     question: str,
     payload: Optional[Dict[str, Any]],
@@ -231,9 +320,15 @@ def answer_followup_question(
 ) -> str:
     """
     Answers user follow-up questions strictly grounded in the current ECG analysis payload.
+    Automatically detects if the user asked to switch to Hinglish or English.
     """
-    lang = "hinglish" if str(language).lower().startswith("hin") else "en"
     q = (question or "").strip().lower()
+    if any(w in q for w in ["hinglish", "hindi", "samjhao", "batao", "karu", "kaisi", "kya"]):
+        lang = "hinglish"
+    elif "english" in q:
+        lang = "en"
+    else:
+        lang = "hinglish" if str(language).lower().startswith("hin") else "en"
 
     if not payload or not payload.get("assessments"):
         if payload and payload.get("status") == "REJECTED_POOR_IMAGE":
@@ -244,58 +339,96 @@ def answer_followup_question(
                 else f"The previous photo was rejected because: {reasons}. Please upload a sharp, well-lit, flat photo."
             )
         return (
-            "Abhi koi ECG analyze nahi hua hai. Neeche '+' button dabakar apna ECG photo ya file upload karein, ya upar kisi sample par click karein!"
+            "Abhi koi ECG analyze nahi hua hai. Neeche '+ Upload ECG' button dabakar apna ECG photo ya file upload karein, ya upar kisi sample par click karein!"
             if lang == "hinglish"
-            else "No ECG has been analyzed yet. Click '+' below to upload an ECG photo or file, or choose a sample!"
+            else "No ECG has been analyzed yet. Click '+ Upload ECG' below to upload an ECG photo or file, or choose a sample!"
         )
 
     assessments = payload.get("assessments", {})
     sqi = payload.get("signal_quality") or {}
     pe = payload.get("primary_explanation") or {}
-    detected = payload.get("detected_conditions") or []
 
-    # 1. Questions about leads / heart region / graph
+    # 1. Detailed / "ache se samjhao" / "explain in hinglish" / "breakdown"
+    if any(
+        k in q
+        for k in [
+            "samjhao",
+            "detail",
+            "explain",
+            "explan",
+            "hinglish",
+            "hindi",
+            "english",
+            "breakdown",
+            "matlab",
+            "meaning",
+            "problem",
+            "kya hua",
+            "report",
+            "ecg",
+        ]
+    ) and not any(k in q for k in ["lead", "graph", "red", "gold", "quality", "sqi", "doctor"]):
+        return _build_detailed_walkthrough(payload, lang)
+
+    # 2. Questions about leads / heart region / graph
     if any(k in q for k in ["lead", "graph", "hissa", "part", "artery", "territory", "red", "gold", "focus"]):
         dom = pe.get("dominant_territory", "Unknown")
         dom_plain = TERRITORY_PLAIN.get(dom, {}).get(lang, dom)
         leads = ", ".join(pe.get("top_leads") or [])
+        lead_attrs = pe.get("lead_attributions") or {}
+        top_details = ", ".join(
+            f"Lead {l} ({lead_attrs[l]:.1f}%)" if l in lead_attrs else f"Lead {l}"
+            for l in (pe.get("top_leads") or [])
+        )
         if lang == "hinglish":
             return (
-                f"AI ne sabse zyada dhyan **{dom_plain}** par diya hai (top leads: **{leads}**). "
-                "Neeche graph me jin boxes par **Gold border (★)** hai woh sabse important leads hain, "
-                "aur unke andar **Red vertical pattiyan** dikhati hain ki kis dhadkan (heartbeat) par AI ne focus kiya."
+                f"AI ne sabse zyada dhyan **{dom_plain}** par diya hai.\n\n"
+                f"• **Top 3 Focus Leads:** {top_details}\n"
+                "• **Gold border (★):** Yeh woh 3 leads hain jinhone AI ke decision ko sabse zyada shape kiya.\n"
+                "• **Red vertical pattiyan:** Yeh 1D-CNN model ka attention hai — matlab inhi exact heartbeats/segments me AI ko sabse zyada changes dikhe."
             )
         return (
-            f"The AI focused most strongly on the **{dom_plain}** (top leads: **{leads}**). "
-            "In the ECG chart below, boxes with a **gold border (★)** are the most influential leads, "
-            "and the **red vertical bands** show the exact heartbeats the 1D-CNN model paid attention to."
+            f"The AI focused most strongly on the **{dom_plain}**.\n\n"
+            f"• **Top 3 Focus Leads:** {top_details}\n"
+            "• **Gold border (★):** Marks the 3 leads that influenced the prediction the most.\n"
+            "• **Red vertical bands:** Shows the exact heartbeats/wave segments the 1D-CNN paid attention to."
         )
 
-    # 2. Questions about quality / noise / SQI
+    # 3. Questions about quality / noise / SQI
     if any(k in q for k in ["quality", "sqi", "noise", "blur", "saaf", "clear", "photo"]):
         sqi_pct = round((sqi.get("sqi_score") or 0) * 100)
         grade = sqi.get("grade", "N/A")
+        metrics = sqi.get("metrics") or {}
         warns = sqi.get("warnings") or []
         if lang == "hinglish":
-            extra = f" Warnings: {'; '.join(warns)}" if warns else " Koi bada noise artifact nahi mila."
-            return f"Is ECG signal ki quality **{sqi_pct}% ({grade})** hai.{extra}"
-        extra = f" Warnings: {'; '.join(warns)}" if warns else " No major noise artifacts were detected."
-        return f"The ECG signal quality score is **{sqi_pct}% ({grade})**.{extra}"
+            extra = f"\n• **Warnings:** {'; '.join(warns)}" if warns else "\n• Koi bada noise artifact nahi mila."
+            return (
+                f"Is ECG signal ki quality **{sqi_pct}% ({grade})** hai.\n"
+                f"• Dead/Disconnected Leads: {metrics.get('dead_lead_count', 0)}\n"
+                f"• Baseline Drift: {metrics.get('mean_drift_ratio', 0)} | High-Freq Noise: {metrics.get('mean_hf_noise_ratio', 0)}"
+                f"{extra}"
+            )
+        extra = f"\n• **Warnings:** {'; '.join(warns)}" if warns else "\n• No major noise artifacts were detected."
+        return (
+            f"The ECG signal quality score is **{sqi_pct}% ({grade})**.\n"
+            f"• Dead/Disconnected Leads: {metrics.get('dead_lead_count', 0)}\n"
+            f"• Baseline Drift: {metrics.get('mean_drift_ratio', 0)} | High-Freq Noise: {metrics.get('mean_hf_noise_ratio', 0)}"
+            f"{extra}"
+        )
 
-    # 3. Questions about doctor / what to do next
+    # 4. Questions about doctor / what to do next
     if any(k in q for k in ["doctor", "kya karu", "what to do", "next", "hospital", "emergency", "medicine", "dawai"]):
         if lang == "hinglish":
             return (
-                "Main ek AI hoon isliye dawai ya final diagnosis nahi de sakta. "
-                "Agar aapko seene me dard, bhari-pan, pasina, ya saans lene me dikkat ho toh turant emergency doctor ke paas jaayein. "
-                "Warna apna asli ECG printout lekar cardiologist ko dikhayein aur unhe batayein ki AI screening me kya dikha."
+                "Main ek AI research tool hoon isliye dawai ya final medical diagnosis nahi de sakta.\n\n"
+                "• Agar seene me dard, bhari-pan, pasina, ya saans lene me dikkat ho toh **turant emergency doctor/hospital jaayein**.\n"
+                "• Warna apna asli ECG printout lekar cardiologist ko dikhayein — khaas kar top highlighted leads par unki rai lein."
             )
         return (
-            "As an AI research tool, I cannot prescribe medicine or confirm a diagnosis. "
-            "If you have chest pain, pressure, sweating, or shortness of breath, seek emergency medical care immediately. "
-            "Otherwise, share your original ECG printout with a doctor or cardiologist for clinical confirmation."
+            "As an AI research tool, I cannot prescribe medicine or confirm a diagnosis.\n\n"
+            "• If experiencing chest pain, pressure, sweating, or shortness of breath, **seek emergency medical care immediately**.\n"
+            "• Otherwise, share your original ECG printout with a doctor or cardiologist for clinical confirmation."
         )
 
-    # 4. General summary / "kya problem hai" / "meaning"
-    nar = build_plain_narrative(payload, language=lang)
-    return f"{nar['headline']}\n\n{nar['summary']}\n\n{nar['next_step']}"
+    # 5. Default: give full walkthrough rather than repeating short headline
+    return _build_detailed_walkthrough(payload, lang)

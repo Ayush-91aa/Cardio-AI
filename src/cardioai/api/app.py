@@ -231,7 +231,7 @@ def list_sample_records():
 
     curated = []
     targets = [
-        ("MI", lambda s: "MI" in s, 2),
+        ("MI", lambda s: "MI" in s, 3),
         ("STTC", lambda s: s == ["STTC"], 2),
         ("CD", lambda s: "CD" in s and "MI" not in s, 2),
         ("HYP", lambda s: "HYP" in s and "MI" not in s, 2),
@@ -241,6 +241,11 @@ def list_sample_records():
 
     for label, pred_fn, count in targets:
         subset = test_df[test_df["superclasses"].apply(pred_fn)]
+        if label == "MI":
+            # Prefer clear high-confidence MI test cases like ECG #39 before borderline cases like #8
+            subset = subset.sort_index(ascending=False)
+            if 39 in subset.index:
+                subset = pd.concat([subset.loc[[39]], subset.drop(index=[39])])
         taken = 0
         for ecg_id, row in subset.iterrows():
             if ecg_id in used_ids:

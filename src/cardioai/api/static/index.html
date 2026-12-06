@@ -266,6 +266,7 @@
       padding: 10px 11px;
     }
     .check-pill.pos { border-color: var(--red); background: rgba(127, 29, 29, 0.25); }
+    .check-pill.borderline { border-color: var(--amber); background: rgba(120, 53, 15, 0.25); }
     .check-pill-name { font-size: 12px; color: var(--muted); font-weight: 600; }
     .check-pill-val { font-size: 15px; font-weight: 700; margin-top: 3px; }
 
@@ -489,7 +490,11 @@
       currentLang = lang;
       document.getElementById("langEn").classList.toggle("active", lang === "en");
       document.getElementById("langHi").classList.toggle("active", lang === "hinglish");
-      renderWelcomeIfEmpty();
+      if (lastDiagnosis) {
+        renderDiagnosisMessage(lastDiagnosis);
+      } else {
+        renderWelcomeIfEmpty();
+      }
     }
 
     function resetChat() {
@@ -711,13 +716,25 @@
           if (!a) return;
           const pct = Math.round(a.probability * 100);
           const label = SIMPLE_NAMES[dis][currentLang];
-          const statusWord = a.is_positive
-            ? (currentLang === "hinglish" ? `Mila (${pct}%)` : `Detected (${pct}%)`)
-            : (currentLang === "hinglish" ? `Normal (${pct}%)` : `Clear (${pct}%)`);
+          const isBorderline = !a.is_positive && a.risk_category === "Moderate / Borderline";
+          let statusWord, pillCls, valColor;
+          if (a.is_positive) {
+            statusWord = currentLang === "hinglish" ? `Mila (${pct}%)` : `Detected (${pct}%)`;
+            pillCls = "pos";
+            valColor = "#fca5a5";
+          } else if (isBorderline) {
+            statusWord = currentLang === "hinglish" ? `Borderline (${pct}%)` : `Borderline (${pct}%)`;
+            pillCls = "borderline";
+            valColor = "#fde68a";
+          } else {
+            statusWord = currentLang === "hinglish" ? `Normal (${pct}%)` : `Clear (${pct}%)`;
+            pillCls = "";
+            valColor = "#6ee7b7";
+          }
           checksHtml += `
-            <div class="check-pill ${a.is_positive ? "pos" : ""}">
+            <div class="check-pill ${pillCls}">
               <div class="check-pill-name">${label}</div>
-              <div class="check-pill-val" style="color:${a.is_positive ? "#fca5a5" : "#6ee7b7"}">${statusWord}</div>
+              <div class="check-pill-val" style="color:${valColor}">${statusWord}</div>
             </div>
           `;
         });
